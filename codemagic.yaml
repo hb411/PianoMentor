@@ -302,7 +302,8 @@ workflows:
                   selectedDestination = endpoint
               }
               @Published var localAudio = false
-              @Published var instrument = 0
+              @Published private(set) var instrument = 0
+              private var loadedInstrument: Int?
               @Published var volume: Float = 0.8
               private let engine = AVAudioEngine()
               private let sampler = AVAudioUnitSampler()
@@ -346,7 +347,34 @@ workflows:
                       try AVAudioSession.sharedInstance().setActive(true)
                       try engine.start()
                   }
+                  if loadedInstrument != instrument {
+                      let candidates = [
+                          Bundle.main.url(forResource: "PianoMentor", withExtension: "sf2"),
+                          URL(fileURLWithPath: "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls"),
+                          URL(fileURLWithPath: "/System/Library/Audio/UISounds/gs_instruments.dls")
+                      ].compactMap { $0 }.filter { FileManager.default.isReadableFile(atPath: $0.path) }
+                      if let bank = candidates.first {
+                          try sampler.loadSoundBankInstrument(at: bank, program: UInt8(instrument), bankMSB: UInt8(kAUSampler_DefaultMelodicBankMSB), bankLSB: UInt8(kAUSampler_DefaultBankLSB))
+                      } else if instrument != 0 || loadedInstrument != nil {
+                          throw NSError(domain: "PianoMentor.Audio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Instrument sound bank unavailable on this device"])
+                      }
+                      loadedInstrument = instrument
+                  }
                   engine.mainMixerNode.outputVolume = volume
+              }
+
+              func selectInstrument(_ program: Int) {
+                  guard [0, 4, 16].contains(program), program != instrument else { return }
+                  stopPlayback()
+                  let previous = instrument
+                  instrument = program
+                  do { try configureAudio() }
+                  catch {
+                      instrument = previous
+                      loadedInstrument = nil
+                      try? configureAudio()
+                      status = error.localizedDescription
+                  }
               }
 
               func setVolume(_ value: Float) {
@@ -840,6 +868,14 @@ workflows:
                       NavigationStack {
                           Form {
                               Toggle("Internal audio (experimental)", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
+                              if midi.localAudio {
+                                  Picker("Instrument", selection: Binding(get: { midi.instrument }, set: { midi.selectInstrument($0) })) {
+                                      Text("Acoustic grand").tag(0)
+                                      Text("Electric piano").tag(4)
+                                      Text("Drawbar organ").tag(16)
+                                  }
+                                  Text("Additional sounds require an available compatible sound bank.").font(.caption)
+                              }
                               HStack {
                                   Text("Local volume")
                                   Slider(value: Binding(get: { Double(midi.volume) }, set: { midi.setVolume(Float($0)) }), in: 0...1)
