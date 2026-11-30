@@ -1146,6 +1146,11 @@ workflows:
       - name: Set up code signing
         script: |
           xcode-project use-profiles
+      - name: Compile preflight with full Swift diagnostics
+        script: |
+          set -o pipefail
+          mkdir -p build/diagnostics
+          xcodebuild -project PianoMentor.xcodeproj -scheme PianoMentor -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build 2>&1 | tee build/diagnostics/swift-build.log
       - name: Build signed IPA
         script: |
           xcode-project build-ipa --project PianoMentor.xcodeproj --scheme PianoMentor
@@ -1169,6 +1174,7 @@ workflows:
           PY
     artifacts:
       - build/ios/ipa/*.ipa
+      - build/diagnostics/*.log
     publishing:
       app_store_connect:
         auth: integration
