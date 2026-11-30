@@ -704,7 +704,7 @@ workflows:
                           }
                           Text(midi.playbackNotes.sorted().map { noteName($0) }.joined(separator: " – "))
                               .font(.headline).monospacedDigit()
-                          LivePitchStaff(notes: midi.playbackNotes).frame(height: 170)
+                          LivePitchStaff(notes: midi.playbackNotes).frame(width: 240, height: 170)
                           KeyboardView(activeNotes: midi.playbackNotes).frame(height: 120)
                           Text(midi.status).font(.caption)
                           Text("Live pitch notation is inferred from MIDI; rhythmic notation and fingering are not yet available.").font(.footnote).foregroundStyle(.secondary)
@@ -823,7 +823,7 @@ workflows:
                       Text(midi.lastNote == nil ? "Play a key on the Yamaha" : "MIDI note \(midi.lastNote!) · velocity \(midi.lastVelocity)")
                           .font(.title3).foregroundStyle(.secondary)
 
-                      LivePitchStaff(notes: shownNotes).frame(height: 120).padding(.horizontal)
+                      LivePitchStaff(notes: shownNotes).frame(width: 220, height: 150).padding(.horizontal)
                       KeyboardView(activeNotes: midi.activeNotes.union(midi.playbackNotes), onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
                           .frame(height: 190).padding(.horizontal)
 
@@ -1056,39 +1056,55 @@ workflows:
               var body: some View {
                   Canvas { context, size in
                       let visible = notes.sorted().filter { (21...108).contains($0) }
-                      let low = min(16, visible.map { step($0) }.min() ?? 16)
-                      let high = max(40, visible.map { step($0) }.max() ?? 40)
-                      let spacing = size.height / CGFloat(high - low + 4)
-                      func y(_ degree: Int) -> CGFloat { CGFloat(high - degree + 2) * spacing }
+                      let low = min(18, visible.map { step($0) }.min() ?? 18)
+                      let high = max(38, visible.map { step($0) }.max() ?? 38)
+                      let spacing = min(6, size.height / CGFloat(high - low + 4))
+                      func y(_ degree: Int) -> CGFloat {
+                          size.height / 2 + (CGFloat(high + low) / 2 - CGFloat(degree)) * spacing
+                      }
                       func line(_ x1: CGFloat, _ x2: CGFloat, _ degree: Int) {
                           var path = Path()
                           path.move(to: CGPoint(x: x1, y: y(degree)))
                           path.addLine(to: CGPoint(x: x2, y: y(degree)))
                           context.stroke(path, with: .foreground, lineWidth: 1)
                       }
+                      let center = size.width * 0.62
+                      let headWidth = spacing * 2.5
+                      let headHeight = spacing * 1.7
                       for degree in [18,20,22,24,26,30,32,34,36,38] {
                           line(28, size.width - 8, degree)
                       }
-                      context.draw(Text("𝄞").font(.system(size: 27)), at: CGPoint(x: 15, y: y(34)))
-                      context.draw(Text("𝄢").font(.system(size: 27)), at: CGPoint(x: 15, y: y(22)))
-                      for (index, note) in visible.enumerated() {
+                      context.draw(Text("𝄞").font(.system(size: spacing * 8)), at: CGPoint(x: 18, y: y(32)))
+                      context.draw(Text("𝄢").font(.system(size: spacing * 6)), at: CGPoint(x: 18, y: y(24)))
+                      var previousDegree: Int? = nil
+                      var displaced = false
+                      var accidentalDegrees: [Int] = []
+                      for note in visible {
                           let degree = step(note)
-                          let x = 48 + CGFloat(index) * max(1, (size.width - 65) / CGFloat(max(1, visible.count)))
-                          if degree == 28 { line(x - 9, x + 9, degree) }
+                          if let previous = previousDegree, degree - previous <= 1 {
+                              displaced.toggle()
+                          } else { displaced = false }
+                          previousDegree = degree
+                          let x = center + (displaced ? headWidth * 0.85 : 0)
+                          let ledgerHalf = headWidth * 0.85
+                          if degree == 28 { line(x - ledgerHalf, x + ledgerHalf, 28) }
                           if degree <= 16 {
-                              for ledger in stride(from: 16, through: degree, by: -2) { line(x - 9, x + 9, ledger) }
+                              for ledger in stride(from: 16, through: degree, by: -2) { line(x - ledgerHalf, x + ledgerHalf, ledger) }
                           }
                           if degree >= 40 {
-                              for ledger in stride(from: 40, through: degree, by: 2) { line(x - 9, x + 9, ledger) }
+                              for ledger in stride(from: 40, through: degree, by: 2) { line(x - ledgerHalf, x + ledgerHalf, ledger) }
                           }
-                          let rect = CGRect(x: x - 5, y: y(degree) - 3.5, width: 10, height: 7)
-                          context.fill(Path(ellipseIn: rect), with: .foreground)
+                          let rect = CGRect(x: x - headWidth / 2, y: y(degree) - headHeight / 2, width: headWidth, height: headHeight)
+                          context.stroke(Path(ellipseIn: rect), with: .foreground, lineWidth: max(1, spacing * 0.25))
                           if [1,3,6,8,10].contains(note % 12) {
-                              context.draw(Text("♯").font(.system(size: 12)), at: CGPoint(x: x - 11, y: y(degree)))
+                              let nearby = accidentalDegrees.filter { abs($0 - degree) < 6 }.count
+                              let ax = center - headWidth * (1.25 + CGFloat(nearby))
+                              context.draw(Text("♯").font(.system(size: spacing * 3)), at: CGPoint(x: ax, y: y(degree)))
+                              accidentalDegrees.append(degree)
                           }
                       }
                   }
-                  .accessibilityLabel("Live pitch staff, full piano range")
+                  .accessibilityLabel("Live pitch staff, simultaneous notes stacked")
               }
           }
 
