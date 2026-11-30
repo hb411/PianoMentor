@@ -629,6 +629,7 @@ workflows:
           import CoreMIDI
           import UniformTypeIdentifiers
           import UIKit
+          import AVFoundation
 
           struct ContentView: View {
               @EnvironmentObject var midi: MIDIManager
