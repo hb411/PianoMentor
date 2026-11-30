@@ -816,10 +816,18 @@ workflows:
 
                       Spacer()
                       let shownNotes = midi.activeNotes.union(midi.playbackNotes)
-                      if let chord = chordName(shownNotes) {
-                          Text(chord).font(.title.bold())
-                      }
-                      Text(shownNotes.isEmpty ? "—" : shownNotes.sorted().map { noteName($0) }.joined(separator: " – ")).font(.system(size: 42, weight: .bold, design: .rounded))
+                      Text(chordName(shownNotes) ?? " ")
+                          .font(.title.bold())
+                          .lineLimit(1)
+                          .minimumScaleFactor(0.5)
+                          .frame(height: 36)
+                          .frame(maxWidth: .infinity)
+                      Text(shownNotes.isEmpty ? "—" : shownNotes.sorted().map { noteName($0) }.joined(separator: " – "))
+                          .font(.system(size: 42, weight: .bold, design: .rounded))
+                          .lineLimit(1)
+                          .minimumScaleFactor(0.3)
+                          .frame(height: 54)
+                          .frame(maxWidth: .infinity)
                       Text(midi.lastNote == nil ? "Play a key on the Yamaha" : "MIDI note \(midi.lastNote!) · velocity \(midi.lastVelocity)")
                           .font(.title3).foregroundStyle(.secondary)
 
