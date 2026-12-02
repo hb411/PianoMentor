@@ -699,15 +699,14 @@ workflows:
                               }
                           }
                           Button("Stop", role: .destructive) { midi.stopPlayback() }
-                          if let chord = chordName(midi.playbackNotes) {
-                              Text(chord).font(.title2.bold())
-                          }
+                          Text(chordName(midi.playbackNotes) ?? " ")
+                              .font(.title2.bold()).lineLimit(1).frame(height: 32)
                           Text(midi.playbackNotes.sorted().map { noteName($0) }.joined(separator: " – "))
-                              .font(.headline).monospacedDigit()
-                          LivePitchStaff(notes: midi.playbackNotes).frame(width: 240, height: 170)
+                              .font(.headline).monospacedDigit().lineLimit(1).frame(height: 26)
+                          LivePitchStaff(notes: midi.playbackNotes, timingScale: midi.songTempo).frame(width: 240, height: 170)
                           KeyboardView(activeNotes: midi.playbackNotes).frame(height: 120)
                           Text(midi.status).font(.caption)
-                          Text("Rhythm inferred from observed note timing at reference 120 BPM; not an engraved score.").font(.footnote).foregroundStyle(.secondary)
+                          Text("Rhythm inferred at reference 120 BPM, adjusted for playback speed; not an engraved score.").font(.footnote).foregroundStyle(.secondary)
                       }
                       .navigationTitle("MIDI Music Library")
                       .searchable(text: $songSearch)
@@ -1075,9 +1074,10 @@ workflows:
               }
           }
 
-          // Pitch-only grand staff, not a rhythmic score.
+          // Compact grand staff with inferred rhythmic values.
           struct LivePitchStaff: View {
               let notes: Set<Int>
+              var timingScale: Double = 1.0
               private struct Attack: Identifiable {
                   let id = UUID()
                   let note: Int
@@ -1089,7 +1089,7 @@ workflows:
                   let now = ProcessInfo.processInfo.systemUptime
                   for note in previous.subtracting(current) {
                       if let i = attacks.lastIndex(where: { $0.note == note && $0.duration == nil }) {
-                          attacks[i].duration = max(0, now - attacks[i].onset)
+                          attacks[i].duration = max(0, now - attacks[i].onset) * timingScale
                       }
                   }
                   if let last = attacks.last, now - last.onset > 4, previous.isEmpty { attacks.removeAll() }
