@@ -677,7 +677,7 @@ workflows:
               private var musicLibraryView: some View {
                   NavigationStack {
                       List {
-                          Button("Import MIDI file") { importingMIDI = true }
+                          Button("Import MIDI files or folder") { importingMIDI = true }
                           if !importError.isEmpty { Text(importError).foregroundStyle(.red) }
                           Toggle("Favorites only", isOn: $favoritesOnly)
                           HStack {
@@ -713,10 +713,29 @@ workflows:
                       .searchable(text: $songSearch)
                       .toolbar { Button("Done") { midi.stopPlayback(); musicLibrary = false } }
                       .onAppear { refreshSongs() }
-                      .fileImporter(isPresented: $importingMIDI, allowedContentTypes: [.midi], allowsMultipleSelection: true) { result in
+                      .fileImporter(isPresented: $importingMIDI, allowedContentTypes: [.midi, .folder], allowsMultipleSelection: true) { result in
                           do {
                               importError = ""
-                              for url in try result.get() { try importSong(url) }
+                              var failures: [String] = []
+                              for url in try result.get() {
+                                  let access = url.startAccessingSecurityScopedResource()
+                                  defer { if access { url.stopAccessingSecurityScopedResource() } }
+                                  do {
+                                      let values = try url.resourceValues(forKeys: [.isDirectoryKey])
+                                      if values.isDirectory == true {
+                                          guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
+                                              throw NSError(domain: "PianoMentor", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot open MIDI folder"])
+                                          }
+                                          for case let file as URL in entries {
+                                              guard ["mid", "midi"].contains(file.pathExtension.lowercased()),
+                                                    (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                                              do { try importSong(file) }
+                                              catch { failures.append(file.lastPathComponent + ": " + error.localizedDescription) }
+                                          }
+                                      } else { try importSong(url) }
+                                  } catch { failures.append(url.lastPathComponent + ": " + error.localizedDescription) }
+                              }
+                              importError = failures.joined(separator: "\n")
                           } catch { importError = error.localizedDescription }
                       }
                   }
