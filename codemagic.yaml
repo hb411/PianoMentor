@@ -707,7 +707,7 @@ workflows:
                           LivePitchStaff(notes: midi.playbackNotes).frame(width: 240, height: 170)
                           KeyboardView(activeNotes: midi.playbackNotes).frame(height: 120)
                           Text(midi.status).font(.caption)
-                          Text("Live pitch notation is inferred from MIDI; rhythmic notation and fingering are not yet available.").font(.footnote).foregroundStyle(.secondary)
+                          Text("Rhythm inferred from observed note timing at reference 120 BPM; not an engraved score.").font(.footnote).foregroundStyle(.secondary)
                       }
                       .navigationTitle("MIDI Music Library")
                       .searchable(text: $songSearch)
@@ -832,6 +832,7 @@ workflows:
                           .font(.title3).foregroundStyle(.secondary)
 
                       LivePitchStaff(notes: shownNotes).frame(width: 220, height: 150).padding(.horizontal)
+                      Text("Inferred rhythm · 120 BPM reference").font(.caption2).foregroundStyle(.secondary)
                       KeyboardView(activeNotes: midi.activeNotes.union(midi.playbackNotes), onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
                           .frame(height: 190).padding(.horizontal)
 
@@ -1058,12 +1059,44 @@ workflows:
           // Pitch-only grand staff, not a rhythmic score.
           struct LivePitchStaff: View {
               let notes: Set<Int>
+              private struct Attack: Identifiable {
+                  let id = UUID()
+                  let note: Int
+                  let onset: TimeInterval
+                  var duration: TimeInterval? = nil
+              }
+              @State private var attacks: [Attack] = []
+              private func capture(_ previous: Set<Int>, _ current: Set<Int>) {
+                  let now = ProcessInfo.processInfo.systemUptime
+                  for note in previous.subtracting(current) {
+                      if let i = attacks.lastIndex(where: { $0.note == note && $0.duration == nil }) {
+                          attacks[i].duration = max(0, now - attacks[i].onset)
+                      }
+                  }
+                  if let last = attacks.last, now - last.onset > 4, previous.isEmpty { attacks.removeAll() }
+                  for note in current.subtracting(previous).sorted() { attacks.append(Attack(note: note, onset: now)) }
+                  if attacks.count > 96 { attacks.removeFirst(attacks.count - 96) }
+              }
+              // Approximate rhythmic values at a reference tempo of 120 BPM.
+              private func rhythm(_ seconds: TimeInterval?) -> Int {
+                  guard let seconds else { return 2 }
+                  let values = [2.0, 1.0, 0.5, 0.25, 0.125]
+                  return values.indices.min(by: { abs(log(max(seconds, 0.01) / values[$0])) < abs(log(max(seconds, 0.01) / values[$1])) }) ?? 2
+              }
               private func step(_ note: Int) -> Int {
                   (note / 12 - 1) * 7 + [0,0,1,1,2,3,3,4,4,5,5,6][note % 12]
               }
               var body: some View {
                   Canvas { context, size in
-                      let visible = notes.sorted().filter { (21...108).contains($0) }
+                      let recent = attacks.filter { (21...108).contains($0.note) }
+                      var groups: [[Attack]] = []
+                      for attack in recent {
+                          if let first = groups.last?.first, attack.onset - first.onset <= 0.045 {
+                              groups[groups.count - 1].append(attack)
+                          } else { groups.append([attack]) }
+                      }
+                      groups = Array(groups.suffix(4))
+                      let visible = groups.flatMap { $0.map(\.note) }
                       let low = min(18, visible.map { step($0) }.min() ?? 18)
                       let high = max(38, visible.map { step($0) }.max() ?? 38)
                       let spacing = min(6, size.height / CGFloat(high - low + 4))
@@ -1076,7 +1109,7 @@ workflows:
                           path.addLine(to: CGPoint(x: x2, y: y(degree)))
                           context.stroke(path, with: .foreground, lineWidth: 1)
                       }
-                      let center = size.width * 0.62
+                      let columnWidth = (size.width - 58) / 4
                       let headWidth = spacing * 2.5
                       let headHeight = spacing * 1.7
                       for degree in [18,20,22,24,26,30,32,34,36,38] {
@@ -1084,10 +1117,13 @@ workflows:
                       }
                       context.draw(Text("𝄞").font(.system(size: spacing * 8)), at: CGPoint(x: 18, y: y(32)))
                       context.draw(Text("𝄢").font(.system(size: spacing * 6)), at: CGPoint(x: 18, y: y(24)))
+                      for (column, group) in groups.enumerated() {
+                      let center = 48 + CGFloat(column) * columnWidth
                       var previousDegree: Int? = nil
                       var displaced = false
                       var accidentalDegrees: [Int] = []
-                      for note in visible {
+                      for attack in group.sorted(by: { $0.note < $1.note }) {
+                          let note = attack.note
                           let degree = step(note)
                           if let previous = previousDegree, degree - previous <= 1 {
                               displaced.toggle()
@@ -1103,7 +1139,24 @@ workflows:
                               for ledger in stride(from: 40, through: degree, by: 2) { line(x - ledgerHalf, x + ledgerHalf, ledger) }
                           }
                           let rect = CGRect(x: x - headWidth / 2, y: y(degree) - headHeight / 2, width: headWidth, height: headHeight)
-                          context.stroke(Path(ellipseIn: rect), with: .foreground, lineWidth: max(1, spacing * 0.25))
+                          let value = rhythm(attack.duration)
+                          if value <= 1 { context.stroke(Path(ellipseIn: rect), with: .foreground, lineWidth: max(1, spacing * 0.25)) }
+                          else { context.fill(Path(ellipseIn: rect), with: .foreground) }
+                          if value > 0 {
+                              let stemX = x + headWidth / 2
+                              let stemY = y(degree) - spacing * 5
+                              var stem = Path()
+                              stem.move(to: CGPoint(x: stemX, y: y(degree)))
+                              stem.addLine(to: CGPoint(x: stemX, y: stemY))
+                              if value >= 3 {
+                                  for flag in 0..<(value - 2) {
+                                      let fy = stemY + CGFloat(flag) * spacing * 1.4
+                                      stem.move(to: CGPoint(x: stemX, y: fy))
+                                      stem.addQuadCurve(to: CGPoint(x: stemX + spacing * 1.5, y: fy + spacing * 2), control: CGPoint(x: stemX + spacing * 2, y: fy + spacing * 0.8))
+                                  }
+                              }
+                              context.stroke(stem, with: .foreground, lineWidth: 1)
+                          }
                           if [1,3,6,8,10].contains(note % 12) {
                               let nearby = accidentalDegrees.filter { abs($0 - degree) < 6 }.count
                               let ax = center - headWidth * (1.25 + CGFloat(nearby))
@@ -1111,8 +1164,11 @@ workflows:
                               accidentalDegrees.append(degree)
                           }
                       }
+                      }
                   }
-                  .accessibilityLabel("Live pitch staff, simultaneous notes stacked")
+                  .onAppear { capture([], notes) }
+                  .onChange(of: notes) { previous, current in capture(previous, current) }
+                  .accessibilityLabel("Inferred rhythmic staff at reference 120 BPM, simultaneous notes stacked")
               }
           }
 
