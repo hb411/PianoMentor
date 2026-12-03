@@ -680,6 +680,10 @@ workflows:
                           Button("Import MIDI files or folder") { importingMIDI = true }
                           if !importError.isEmpty { Text(importError).foregroundStyle(.red) }
                           Toggle("Favorites only", isOn: $favoritesOnly)
+                          Toggle("Internal audio", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
+                              .disabled(midi.isPlaying)
+                          Text(midi.localAudio ? "Playback: internal piano" : "Playback: selected external MIDI device")
+                              .font(.caption).foregroundStyle(.secondary)
                           HStack {
                               Text("Tempo")
                               Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
