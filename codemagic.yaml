@@ -638,6 +638,7 @@ workflows:
           import UniformTypeIdentifiers
           import UIKit
           import AVFoundation
+          import AudioToolbox
 
           struct ContentView: View {
               @EnvironmentObject var midi: MIDIManager
@@ -662,13 +663,21 @@ workflows:
                   guard data.count >= 14, data.prefix(4) == Data([77,84,104,100]) else {
                       throw NSError(domain: "PianoMentor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not a standard MIDI file"])
                   }
+                  var sequence: MusicSequence?
+                  guard NewMusicSequence(&sequence) == noErr, let sequence else {
+                      throw NSError(domain: "PianoMentor", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cannot allocate MIDI parser"])
+                  }
+                  defer { DisposeMusicSequence(sequence) }
+                  guard MusicSequenceFileLoad(sequence, url as CFURL, .midiType, []) == noErr else {
+                      throw NSError(domain: "PianoMentor", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid or unreadable MIDI sequence"])
+                  }
                   try FileManager.default.createDirectory(at: musicFolder, withIntermediateDirectories: true)
                   var target = musicFolder.appendingPathComponent(url.lastPathComponent)
                   if FileManager.default.fileExists(atPath: target.path) {
+                      if (try? Data(contentsOf: target)) == data { return }
                       target = musicFolder.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
                   }
                   try data.write(to: target, options: .atomic)
-                  refreshSongs()
               }
               @State private var songSearch = ""
               @AppStorage("favoriteMIDIFiles") private var favoriteMIDIFiles = "[]"
@@ -746,6 +755,7 @@ workflows:
                                       } else { try importSong(url) }
                                   } catch { failures.append(url.lastPathComponent + ": " + error.localizedDescription) }
                               }
+                              refreshSongs()
                               importError = failures.joined(separator: "\n")
                           } catch { importError = error.localizedDescription }
                       }
