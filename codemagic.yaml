@@ -1140,7 +1140,7 @@ workflows:
                       let visible = groups.flatMap { $0.map(\.note) }
                       let low = min(18, visible.map { step($0) }.min() ?? 18)
                       let high = max(38, visible.map { step($0) }.max() ?? 38)
-                      let spacing = min(6, size.height / CGFloat(high - low + 4))
+                      let spacing = min(6, size.height / CGFloat(high - low + 8), (size.width - 58) / 24)
                       func y(_ degree: Int) -> CGFloat {
                           size.height / 2 + (CGFloat(high + low) / 2 - CGFloat(degree)) * spacing
                       }
@@ -1184,16 +1184,18 @@ workflows:
                           if value <= 1 { context.stroke(Path(ellipseIn: rect), with: .foreground, lineWidth: max(1, spacing * 0.25)) }
                           else { context.fill(Path(ellipseIn: rect), with: .foreground) }
                           if value > 0 {
-                              let stemX = x + headWidth / 2
-                              let stemY = y(degree) - spacing * 5
+                              let downward = degree >= 34 || (degree >= 22 && degree <= 26)
+                              let direction: CGFloat = downward ? 1 : -1
+                              let stemX = x - direction * headWidth / 2
+                              let stemY = y(degree) + direction * spacing * 5
                               var stem = Path()
                               stem.move(to: CGPoint(x: stemX, y: y(degree)))
                               stem.addLine(to: CGPoint(x: stemX, y: stemY))
                               if value >= 3 {
                                   for flag in 0..<(value - 2) {
-                                      let fy = stemY + CGFloat(flag) * spacing * 1.4
+                                      let fy = stemY - direction * CGFloat(flag) * spacing * 1.4
                                       stem.move(to: CGPoint(x: stemX, y: fy))
-                                      stem.addQuadCurve(to: CGPoint(x: stemX + spacing * 1.5, y: fy + spacing * 2), control: CGPoint(x: stemX + spacing * 2, y: fy + spacing * 0.8))
+                                      stem.addQuadCurve(to: CGPoint(x: stemX + spacing * 1.5, y: fy - direction * spacing * 2), control: CGPoint(x: stemX + spacing * 2, y: fy - direction * spacing * 0.8))
                                   }
                               }
                               context.stroke(stem, with: .foreground, lineWidth: 1)
