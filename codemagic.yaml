@@ -463,6 +463,7 @@ workflows:
                   if !local { playbackDestination = dest }
                   let generation = playbackGeneration
                   let origin = ProcessInfo.processInfo.systemUptime
+                  let displayDelay = local ? 0 : max(0, self.visualDelay)
                   var counts: [UInt16: Int] = [:]
                   isPlaying = true
                   func advance(_ index: Int) {
@@ -497,8 +498,15 @@ workflows:
                           }
                           i += 1
                       }
-                      self.playbackNotes = Set(self.sounding.map(Int.init))
-                      if i == timeline.count { self.stopPlayback(); return }
+                      let visualNotes = Set(self.sounding.map(Int.init))
+                      let finished = i == timeline.count
+                      DispatchQueue.main.asyncAfter(deadline: .now() + displayDelay) { [weak self] in
+                          guard let self, generation == self.playbackGeneration else { return }
+                          self.playbackNotes = visualNotes
+                          self.lastPlaybackNotes = visualNotes
+                          if finished { self.stopPlayback() }
+                      }
+                      if finished { return }
                       let next = i
                       DispatchQueue.main.asyncAfter(deadline: .now() + max(0, timeline[next].0 - (ProcessInfo.processInfo.systemUptime - origin))) { advance(next) }
                   }
