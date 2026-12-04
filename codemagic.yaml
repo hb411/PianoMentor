@@ -10,6 +10,9 @@ workflows:
         - pattern: development/polyphonic-midi
           include: true
           source: true
+        - pattern: development/feature-completion
+          include: true
+          source: true
     integrations:
       app_store_connect: PianoMentor Codemagic 3
     environment:
