@@ -874,7 +874,7 @@ workflows:
                       Text(midi.lastNote == nil ? "Play a key on the Yamaha" : "MIDI note \(midi.lastNote!) · velocity \(midi.lastVelocity)")
                           .font(.title3).foregroundStyle(.secondary)
 
-                      LivePitchStaff(notes: shownNotes).frame(width: 220, height: 150).padding(.horizontal)
+                      LivePitchStaff(notes: shownNotes, liveMode: true).frame(width: 220, height: 150).padding(.horizontal)
                       Text("Inferred rhythm · 120 BPM · held notes provisional").font(.caption2).foregroundStyle(.secondary)
                       KeyboardView(activeNotes: midi.activeNotes.union(midi.playbackNotes), onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
                           .frame(height: 190).padding(.horizontal)
@@ -1103,6 +1103,7 @@ workflows:
           struct LivePitchStaff: View {
               let notes: Set<Int>
               var timingScale: Double = 1.0
+              var liveMode = false
               private struct Attack: Identifiable {
                   let id = UUID()
                   let note: Int
@@ -1118,7 +1119,14 @@ workflows:
                       }
                   }
                   if let last = attacks.last, now - last.onset > 4, previous.isEmpty { attacks.removeAll() }
-                  for note in current.subtracting(previous).sorted() { attacks.append(Attack(note: note, onset: now)) }
+                  let added = current.subtracting(previous)
+                  if liveMode && !added.isEmpty && current.count > 1 {
+                      let recentAttack = attacks.last?.onset ?? -100
+                      if previous.isEmpty || now - recentAttack <= 0.045 {
+                          attacks.removeAll { $0.duration != nil }
+                      }
+                  }
+                  for note in added.sorted() { attacks.append(Attack(note: note, onset: now)) }
                   if attacks.count > 96 { attacks.removeFirst(attacks.count - 96) }
               }
               // Approximate rhythmic values at a reference tempo of 120 BPM.
@@ -1132,7 +1140,7 @@ workflows:
               }
               var body: some View {
                   Canvas { context, size in
-                      let recent = attacks.filter { (21...108).contains($0.note) }
+                      let recent = attacks.filter { (21...108).contains($0.note) }.sorted { $0.onset == $1.onset ? $0.note < $1.note : $0.onset < $1.onset }
                       var groups: [[Attack]] = []
                       for attack in recent {
                           if let first = groups.last?.first, attack.onset - first.onset <= 0.045, !groups[groups.count - 1].contains(where: { $0.note == attack.note }) {
