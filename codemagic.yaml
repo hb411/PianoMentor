@@ -727,7 +727,7 @@ workflows:
                           LivePitchStaff(notes: midi.playbackNotes, timingScale: midi.songTempo).frame(width: 240, height: 170)
                           KeyboardView(activeNotes: midi.playbackNotes).frame(height: 120)
                           Text(midi.status).font(.caption)
-                          Text("Rhythm inferred at reference 120 BPM, adjusted for playback speed; not an engraved score.").font(.footnote).foregroundStyle(.secondary)
+                          Text("Rhythm inferred at reference 120 BPM, adjusted for playback speed; held notes provisional.").font(.footnote).foregroundStyle(.secondary)
                       }
                       .navigationTitle("MIDI Music Library")
                       .searchable(text: $songSearch)
@@ -872,7 +872,7 @@ workflows:
                           .font(.title3).foregroundStyle(.secondary)
 
                       LivePitchStaff(notes: shownNotes).frame(width: 220, height: 150).padding(.horizontal)
-                      Text("Inferred rhythm · 120 BPM reference").font(.caption2).foregroundStyle(.secondary)
+                      Text("Inferred rhythm · 120 BPM · held notes provisional").font(.caption2).foregroundStyle(.secondary)
                       KeyboardView(activeNotes: midi.activeNotes.union(midi.playbackNotes), onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
                           .frame(height: 190).padding(.horizontal)
 
@@ -1132,7 +1132,7 @@ workflows:
                       let recent = attacks.filter { (21...108).contains($0.note) }
                       var groups: [[Attack]] = []
                       for attack in recent {
-                          if let first = groups.last?.first, attack.onset - first.onset <= 0.045 {
+                          if let first = groups.last?.first, attack.onset - first.onset <= 0.045, !groups[groups.count - 1].contains(where: { $0.note == attack.note }) {
                               groups[groups.count - 1].append(attack)
                           } else { groups.append([attack]) }
                       }
