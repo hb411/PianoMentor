@@ -1222,6 +1222,13 @@ workflows:
                   }
                   .onAppear { capture([], notes) }
                   .onChange(of: notes) { previous, current in capture(previous, current) }
+                  .task(id: notes) {
+                      // Retain a short phrase for reading, then clear idle live notation.
+                      guard liveMode, notes.isEmpty else { return }
+                      do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                      guard !Task.isCancelled else { return }
+                      attacks.removeAll()
+                  }
                   .accessibilityLabel("Inferred rhythmic staff at reference 120 BPM, simultaneous notes stacked")
               }
           }
