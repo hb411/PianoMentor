@@ -391,8 +391,10 @@ workflows:
               }
 
               @Published var songTempo = 1.0
+              @Published private(set) var songDisplayID = UUID()
               func playSong(_ url: URL) {
                   stopPlayback()
+                  songDisplayID = UUID()
                   let local = localAudio
                   let dest = selectedDestination ?? MIDIGetDestination(0)
                   if local {
@@ -727,7 +729,8 @@ workflows:
                               .font(.title2.bold()).lineLimit(1).frame(height: 32)
                           Text(midi.playbackNotes.sorted().map { noteName($0) }.joined(separator: " – "))
                               .font(.headline).monospacedDigit().lineLimit(1).frame(height: 26)
-                          LivePitchStaff(notes: midi.playbackNotes, timingScale: midi.songTempo).frame(width: 240, height: 170)
+                          LivePitchStaff(notes: midi.playbackNotes, timingScale: midi.songTempo)
+                              .id(midi.songDisplayID).frame(width: 240, height: 170)
                           KeyboardView(activeNotes: midi.playbackNotes).frame(height: 120)
                           Text(midi.status).font(.caption)
                           Text("Rhythm inferred at reference 120 BPM, adjusted for playback speed; held notes provisional.").font(.footnote).foregroundStyle(.secondary)
