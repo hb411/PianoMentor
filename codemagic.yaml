@@ -751,6 +751,7 @@ workflows:
                       .searchable(text: $songSearch)
                       .toolbar { Button("Done") { midi.stopPlayback(); musicLibrary = false } }
                       .onAppear { refreshSongs() }
+                      .onDisappear { midi.stopPlayback() }
                       .fileImporter(isPresented: $importingMIDI, allowedContentTypes: [.midi, .folder], allowsMultipleSelection: true) { result in
                           do {
                               importError = ""
