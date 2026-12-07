@@ -659,7 +659,19 @@ workflows:
                   FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MIDI Library", isDirectory: true)
               }
               private func refreshSongs() {
-                  importedSongs = ((try? FileManager.default.contentsOfDirectory(at: musicFolder, includingPropertiesForKeys: nil)) ?? []).filter { ["mid", "midi"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                  let imported = ((try? FileManager.default.contentsOfDirectory(at: musicFolder, includingPropertiesForKeys: [.isRegularFileKey])) ?? []).filter {
+                      ["mid", "midi"].contains($0.pathExtension.lowercased()) &&
+                      (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                  }
+                  let bundled = ["mid", "midi"].flatMap { ext in
+                      Bundle.main.urls(forResourcesWithExtension: ext, subdirectory: nil) ?? []
+                  }
+                  // Imported copies take precedence over identically named bundled scores.
+                  var unique: [String: URL] = [:]
+                  for song in bundled + imported { unique[song.lastPathComponent] = song }
+                  importedSongs = unique.values.sorted {
+                      $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+                  }
               }
               private func importSong(_ url: URL) throws {
                   let access = url.startAccessingSecurityScopedResource()
