@@ -1290,6 +1290,27 @@ workflows:
           }
           SWIFT
 
+      - name: Validate bundled MIDI resources
+        script: |
+          set -e
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          for p in Path("PianoMentor").rglob("*"):
+              if p.suffix.lower() not in (".mid", ".midi"):
+                  continue
+              data = p.read_bytes()
+              assert len(data) >= 14 and data[:4] == b"MThd", f"Invalid MIDI header: {p}"
+              size, fmt, tracks, division = struct.unpack_from(">IHHH", data, 4)
+              assert size >= 6 and fmt in (0, 1, 2) and tracks > 0 and division != 0, f"Invalid MIDI metadata: {p}"
+              offset = 8 + size
+              for _ in range(tracks):
+                  assert data[offset:offset+4] == b"MTrk" and offset+8 <= len(data), f"Missing MIDI track: {p}"
+                  length = struct.unpack_from(">I", data, offset+4)[0]
+                  offset += 8 + length
+                  assert offset <= len(data), f"Truncated MIDI track: {p}"
+              print("Validated MIDI:", p, tracks, "tracks")
+          PY
       - name: Generate Xcode project
         script: |
           set -e
