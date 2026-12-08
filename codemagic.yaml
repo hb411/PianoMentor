@@ -1136,12 +1136,6 @@ workflows:
                   }
                   if let last = attacks.last, now - last.onset > 4, previous.isEmpty { attacks.removeAll() }
                   let added = current.subtracting(previous)
-                  if liveMode && !added.isEmpty && current.count > 1 {
-                      let recentAttack = attacks.last?.onset ?? -100
-                      if previous.isEmpty || now - recentAttack <= 0.045 {
-                          attacks.removeAll { $0.duration != nil }
-                      }
-                  }
                   for note in added.sorted() { attacks.append(Attack(note: note, onset: now)) }
                   if attacks.count > 96 { attacks.removeFirst(attacks.count - 96) }
               }
