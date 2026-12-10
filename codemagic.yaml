@@ -168,6 +168,7 @@ workflows:
               @Published var status = "Looking for MIDI…"
 
               private var client = MIDIClientRef()
+              private var connectedSources: Set<MIDIEndpointRef> = []
               private var inputPort = MIDIPortRef()
               private var outputPort = MIDIPortRef()
 
@@ -202,16 +203,19 @@ workflows:
               }
 
               private func scanAndConnect() {
-                  for i in 0..<MIDIGetNumberOfSources() {
-                      let endpoint = MIDIGetSource(i)
+                  let currentSources = Set((0..<MIDIGetNumberOfSources()).map { MIDIGetSource($0) })
+                  for endpoint in connectedSources.subtracting(currentSources) {
                       MIDIPortDisconnectSource(inputPort, endpoint)
-                      MIDIPortConnectSource(inputPort, endpoint, nil)
+                      connectedSources.remove(endpoint)
                   }
                   var s: [String] = []
                   for i in 0..<MIDIGetNumberOfSources() {
                       let endpoint = MIDIGetSource(i)
                       s.append(name(endpoint))
-                      MIDIPortConnectSource(inputPort, endpoint, nil)
+                      if !connectedSources.contains(endpoint),
+                         MIDIPortConnectSource(inputPort, endpoint, nil) == noErr {
+                          connectedSources.insert(endpoint)
+                      }
                   }
                   var d: [String] = []
                   for i in 0..<MIDIGetNumberOfDestinations() { d.append(name(MIDIGetDestination(i))) }
