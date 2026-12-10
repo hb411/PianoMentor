@@ -1326,6 +1326,63 @@ workflows:
                   assert offset <= len(data), f"Truncated MIDI track: {p}"
               print("Validated MIDI:", p, tracks, "tracks")
           PY
+      - name: Generate original offline instrument bank
+        script: |
+          set -e
+          python3 - <<'PY'
+          import math, struct
+          from pathlib import Path
+          def pack(fmt, *v): return struct.pack('<'+fmt, *v)
+          def chunk(tag, data): return tag.encode()+pack('I',len(data))+data+(b'\0' if len(data)%2 else b'')
+          def group(tag, *items): return chunk('LIST',tag.encode()+b''.join(items))
+          def name(s): return s.encode()[:20].ljust(20,b'\0')
+          rate=44100
+          samples=[]; headers=[]; gens=[]; bags=[]
+          # Original additive synthesis, sampled at octave intervals to limit aliasing.
+          for program in (0,4,16):
+              for root in range(24,109,12):
+                  start=len(samples)
+                  f=440*2**((root-69)/12)
+                  period=max(2,round(rate/f))
+                  length=period*max(8,round(rate*1.5/period))
+                  for i in range(length):
+                      t=i/rate; phase=2*math.pi*i/period
+                      harmonics=([(1,1),(2,.45),(3,.22),(4,.12),(5,.08)] if program==0 else
+                                 [(1,1),(2,.12),(3,.35),(7,.10)] if program==4 else
+                                 [(1,1),(2,.65),(3,.35),(4,.22),(6,.12)])
+                      value=sum(a*math.sin(h*phase) for h,a in harmonics if h*rate/period<rate*.45)
+                      samples.append(round(11000*value/sum(a for h,a in harmonics)))
+                  end=len(samples)
+                  samples.extend([0]*46)
+                  idx=len(headers)
+                  correction=round(1200*math.log2(f/(rate/period)))
+                  headers.append(pack('20sIIIIIBbHH',name(f'{program}-{root}'),start,end,start+period,end-period,rate,root,correction,0,1))
+                  bags.append(pack('HH',len(gens),0))
+                  lo=0 if root==24 else root-6
+                  hi=127 if root==108 else root+5
+                  # Key range, attack, decay, sustain, release, continuous loop, sample ID.
+                  for op,val in [(43,lo|(hi<<8)),(34,-8500),(36,1200 if program==0 else 2400),(37,0 if program==16 else 650),(38,-1800 if program==16 else -900),(54,1),(53,idx)]:
+                      gens.append(pack('Hh',op,val))
+          bags.append(pack('HH',len(gens),0)); gens.append(pack('HH',0,0))
+          headers.append(pack('20sIIIIIBbHH',name('EOS'),len(samples),len(samples),len(samples),len(samples),rate,0,0,0,1))
+          phdr=[]; pbag=[]; pgen=[]; inst=[]
+          for i,(label,program) in enumerate(zip(('Grand','Electric piano','Tonewheel organ'),(0,4,16))):
+              phdr.append(pack('20sHHHIII',name(label),program,0,i,0,0,0))
+              pbag.append(pack('HH',i,0)); pgen.append(pack('HH',41,i))
+              inst.append(pack('20sH',name(label),i*8))
+          phdr.append(pack('20sHHHIII',name('EOP'),0,0,3,0,0,0))
+          pbag.append(pack('HH',3,0)); pgen.append(pack('HH',0,0))
+          inst.append(pack('20sH',name('EOI'),24))
+          info=group('INFO',chunk('ifil',pack('HH',2,1)),chunk('isng',b'EMU8000\0'),chunk('INAM',b'PianoMentor original synthesis\0'))
+          sdta=group('sdta',chunk('smpl',pack(str(len(samples))+'h',*samples)))
+          pdta=group('pdta',*[chunk(tag,b''.join(records)) for tag,records in [
+              ('phdr',phdr),('pbag',pbag),('pmod',[bytes(10)]),('pgen',pgen),('inst',inst),
+              ('ibag',bags),('imod',[bytes(10)]),('igen',gens),('shdr',headers)]])
+          bank=chunk('RIFF',b'sfbk'+info+sdta+pdta)
+          assert len(headers)==25 and len(bags)==25 and len(phdr)==4
+          assert bank[:4]==b'RIFF' and struct.unpack_from('<I',bank,4)[0]==len(bank)-8
+          Path('PianoMentor/PianoMentor.sf2').write_bytes(bank)
+          PY
       - name: Generate Xcode project
         script: |
           set -e
@@ -1354,6 +1411,9 @@ workflows:
               bach_path = p.rsplit('/', 1)[0] + '/Bach - Prelude in C BWV 846.mid'
               assert bach_path in z.namelist(), 'Missing bundled Bach MIDI'
               assert z.read(bach_path) == open('PianoMentor/Bach - Prelude in C BWV 846.mid', 'rb').read(), 'Bundled Bach MIDI differs from source'
+              bank_path = p.rsplit('/', 1)[0] + '/PianoMentor.sf2'
+              assert bank_path in z.namelist(), 'Missing offline instrument bank'
+              assert z.read(bank_path) == open('PianoMentor/PianoMentor.sf2', 'rb').read()
               keys = ['UILaunchScreen', 'UILaunchScreens', 'UILaunchStoryboardName', 'UILaunchStoryboards']
               assert any(k in info for k in keys), 'Missing launch screen in packaged Info.plist'
               import os
