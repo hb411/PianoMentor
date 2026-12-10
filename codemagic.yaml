@@ -362,7 +362,7 @@ workflows:
                       ].compactMap { $0 }.filter { FileManager.default.isReadableFile(atPath: $0.path) }
                       if let bank = candidates.first {
                           try sampler.loadSoundBankInstrument(at: bank, program: UInt8(instrument), bankMSB: UInt8(kAUSampler_DefaultMelodicBankMSB), bankLSB: UInt8(kAUSampler_DefaultBankLSB))
-                      } else if instrument != 0 || loadedInstrument != nil {
+                      } else {
                           throw NSError(domain: "PianoMentor.Audio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Instrument sound bank unavailable on this device"])
                       }
                       loadedInstrument = instrument
@@ -1356,12 +1356,13 @@ workflows:
                   samples.extend([0]*46)
                   idx=len(headers)
                   correction=round(1200*math.log2(f/(rate/period)))
+                  assert -128 <= correction <= 127
                   headers.append(pack('20sIIIIIBbHH',name(f'{program}-{root}'),start,end,start+period,end-period,rate,root,correction,0,1))
                   bags.append(pack('HH',len(gens),0))
                   lo=0 if root==24 else root-6
                   hi=127 if root==108 else root+5
                   # Key range, attack, decay, sustain, release, continuous loop, sample ID.
-                  for op,val in [(43,lo|(hi<<8)),(34,-8500),(36,1200 if program==0 else 2400),(37,0 if program==16 else 650),(38,-1800 if program==16 else -900),(54,1),(53,idx)]:
+                  for op,val in [(43,lo|(hi<<8)),(34,-8500),(36,0 if program==0 else 1200),(37,0 if program==16 else (900 if program==0 else 500)),(38,-1800 if program==16 else -900),(54,1),(53,idx)]:
                       gens.append(pack('Hh',op,val))
           bags.append(pack('HH',len(gens),0)); gens.append(pack('HH',0,0))
           headers.append(pack('20sIIIIIBbHH',name('EOS'),len(samples),len(samples),len(samples),len(samples),rate,0,0,0,1))
