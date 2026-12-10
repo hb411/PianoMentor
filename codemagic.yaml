@@ -1134,6 +1134,8 @@ workflows:
                           attacks[i].duration = max(0, now - attacks[i].onset) * timingScale
                       }
                   }
+                  if liveMode && current.isEmpty { attacks.removeAll(); return }
+                  if liveMode { attacks.removeAll { $0.duration != nil } }
                   if let last = attacks.last, now - last.onset > 4, previous.isEmpty { attacks.removeAll() }
                   let added = current.subtracting(previous)
                   for note in added.sorted() { attacks.append(Attack(note: note, onset: now)) }
@@ -1150,7 +1152,7 @@ workflows:
               }
               var body: some View {
                   Canvas { context, size in
-                      let recent = attacks.filter { (21...108).contains($0.note) }.sorted { $0.onset == $1.onset ? $0.note < $1.note : $0.onset < $1.onset }
+                      let recent = attacks.filter { (21...108).contains($0.note) && (!liveMode || notes.contains($0.note)) }.sorted { $0.onset == $1.onset ? $0.note < $1.note : $0.onset < $1.onset }
                       var groups: [[Attack]] = []
                       for attack in recent {
                           if let first = groups.last?.first, attack.onset - first.onset <= 0.045, !groups[groups.count - 1].contains(where: { $0.note == attack.note }) {
@@ -1233,9 +1235,11 @@ workflows:
                   .onAppear { capture([], notes) }
                   .onChange(of: notes) { previous, current in capture(previous, current) }
                   .task(id: notes) {
-                      // Retain a short phrase for reading, then clear idle live notation.
-                      guard liveMode, notes.isEmpty else { return }
-                      do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                      // Clear idle notation in both live and playback views.
+                      guard notes.isEmpty else { return }
+                      if !liveMode {
+                          do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                      }
                       guard !Task.isCancelled else { return }
                       attacks.removeAll()
                   }
