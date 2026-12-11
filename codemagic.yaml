@@ -247,7 +247,9 @@ workflows:
 
                   for _ in 0..<packetList.pointee.numPackets {
                       let data = UnsafeRawPointer(packet).advanced(by: dataOffset).assumingMemoryBound(to: UInt8.self)
-                      let bytes = Array(UnsafeBufferPointer(start: data, count: Int(packet.pointee.length)))
+                      // MIDI real-time bytes may appear between any two channel-message bytes.
+                      // They do not cancel running status or consume note/velocity positions.
+                      let bytes = Array(UnsafeBufferPointer(start: data, count: Int(packet.pointee.length))).filter { $0 < 0xF8 }
                       var i = 0
                       var runningStatus: UInt8 = 0
 
@@ -264,6 +266,9 @@ workflows:
                           let kind = status & 0xF0
                           if kind == 0x90 || kind == 0x80 {
                               guard i + 1 < bytes.count else { break }
+                              // A new status byte is not a note or velocity. Resynchronize.
+                              if bytes[i] & 0x80 != 0 { runningStatus = 0; continue }
+                              if bytes[i + 1] & 0x80 != 0 { i += 1; runningStatus = 0; continue }
                               let note = Int(bytes[i])
                               let velocity = Int(bytes[i + 1])
                               let channel = UInt32(status & 0x0F)
@@ -271,13 +276,18 @@ workflows:
                               events.append((key, note, velocity, kind == 0x90 && velocity > 0))
                               i += 2
                           } else if kind == 0xC0 || kind == 0xD0 {
-                              i += 1
+                              if i < bytes.count && bytes[i] & 0x80 == 0 { i += 1 }
+                              else { runningStatus = 0 }
                           } else if status >= 0xF0 {
                               // System messages are irrelevant to keyboard note tracking.
                               // Stop parsing this packet rather than risk treating payload bytes as notes.
                               break
                           } else {
-                              i += 2
+                              // Skip only actual data bytes; preserve a following status.
+                              for _ in 0..<2 {
+                                  guard i < bytes.count, bytes[i] & 0x80 == 0 else { runningStatus = 0; break }
+                                  i += 1
+                              }
                           }
                       }
                       packet = UnsafePointer(MIDIPacketNext(UnsafeMutablePointer(mutating: packet)))
