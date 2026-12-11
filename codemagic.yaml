@@ -410,11 +410,13 @@ workflows:
               @Published private(set) var songDisplayID = UUID()
               @Published private(set) var scoreGroups: [[Int]] = []
               @Published private(set) var scorePosition = -1
+              @Published private(set) var scoreDurations: [[Double]] = []
               func playSong(_ url: URL) {
                   stopPlayback()
                   songDisplayID = UUID()
                   songDiagnostics = ""
                   scoreGroups = []
+                  scoreDurations = []
                   scorePosition = -1
                   let local = localAudio
                   let dest = selectedDestination ?? MIDIGetDestination(0)
@@ -431,6 +433,7 @@ workflows:
                   var count: UInt32 = 0
                   MusicSequenceGetTrackCount(sequence, &count)
                   var events: [(Double, UInt8, UInt8, UInt8)] = []
+                  var notation: [Double: [Int: Double]] = [:]
                   for index in 0..<count {
                       var track: MusicTrack?
                       guard MusicSequenceGetIndTrack(sequence, index, &track) == noErr, let track else { continue }
@@ -451,6 +454,8 @@ workflows:
                               if n.channel < 16, n.channel != 9, n.note <= 127, n.velocity > 0, n.velocity <= 127, n.duration.isFinite, n.duration > 0, MusicSequenceGetSecondsForBeats(sequence, beat, &start) == noErr,
                                  MusicSequenceGetSecondsForBeats(sequence, beat + Double(n.duration), &end) == noErr,
                                  start.isFinite, end.isFinite, start >= 0, end > start {
+                                  let pitch = Int(n.note)
+                                  notation[start, default: [:]][pitch] = max(notation[start]?[pitch] ?? 0, Double(n.duration))
                                   events.append((start, n.note, n.velocity, (0x90 | n.channel)))
                                   events.append((end, n.note, 0, (0x80 | n.channel)))
                               }
@@ -506,6 +511,11 @@ workflows:
                       }
                   }
                   scoreGroups = groups.map { Array(Set($0)).sorted() }
+                  let notationTimes = notation.keys.sorted()
+                  scoreDurations = notationTimes.map { time in
+                      let pitches = notation[time] ?? [:]
+                      return pitches.keys.sorted().map { pitches[$0] ?? 1 }
+                  }
                   var cursor = -1
                   playbackUsesLocal = local
                   if !local { playbackDestination = dest }
@@ -792,11 +802,11 @@ workflows:
                               .font(.title2.bold()).lineLimit(1).frame(height: 32)
                           Text(midi.playbackNotes.sorted().map { noteName($0) }.joined(separator: " – "))
                               .font(.headline).monospacedDigit().lineLimit(1).frame(height: 26)
-                          SongCursorStaff(groups: midi.scoreGroups, position: midi.scorePosition)
+                          SongCursorStaff(groups: midi.scoreGroups, durations: midi.scoreDurations, position: midi.scorePosition)
                               .id(midi.songDisplayID).frame(maxWidth: .infinity).frame(height: 170)
                           KeyboardView(activeNotes: midi.playbackNotes).frame(height: 120)
                           Text(midi.status).font(.caption)
-                          Text("Rhythm inferred at reference 120 BPM, adjusted for playback speed; held notes provisional.").font(.footnote).foregroundStyle(.secondary)
+                          Text("MIDI pitch and duration preview; rhythm rounded to nearest basic note value.").font(.footnote).foregroundStyle(.secondary)
                       }
                       .navigationTitle("MIDI Music Library")
                       .searchable(text: $songSearch)
@@ -1172,6 +1182,7 @@ workflows:
           // This is a pitch preview; full rhythmic engraving is a separate step.
           struct SongCursorStaff: View {
               let groups: [[Int]]
+              let durations: [[Double]]
               let position: Int
               private let pageSize = 8
               private func degree(_ note: Int) -> Int {
@@ -1198,14 +1209,36 @@ workflows:
                       context.draw(Text("𝄢").font(.system(size: 26)), at: CGPoint(x: 18, y: y(24)))
                       for (column, group) in groups.dropFirst(start).prefix(pageSize).enumerated() {
                           let x = 44 + (CGFloat(column) + 0.5) * width
-                          for note in group where (21...108).contains(note) {
+                          for (noteIndex, note) in group.enumerated() where (21...108).contains(note) {
                               let d = degree(note)
                               let half = spacing * 1.6
                               if d == 28 { line(x-half, x+half, 28) }
                               if d <= 16 { for ledger in stride(from: 16, through: d, by: -2) { line(x-half, x+half, ledger) } }
                               if d >= 40 { for ledger in stride(from: 40, through: d, by: 2) { line(x-half, x+half, ledger) } }
                               let rect = CGRect(x: x-spacing, y: y(d)-spacing*0.7, width: spacing*2, height: spacing*1.4)
-                              context.fill(Path(ellipseIn: rect), with: .foreground)
+                              let groupIndex = start + column
+                              let beats = durations.indices.contains(groupIndex) && durations[groupIndex].indices.contains(noteIndex) ? durations[groupIndex][noteIndex] : 1
+                              let values = [4.0, 2.0, 1.0, 0.5, 0.25, 0.125]
+                              let rhythm = values.indices.min { abs(log(max(beats, 0.001) / values[$0])) < abs(log(max(beats, 0.001) / values[$1])) } ?? 2
+                              if rhythm <= 1 { context.stroke(Path(ellipseIn: rect), with: .foreground, lineWidth: 1.2) }
+                              else { context.fill(Path(ellipseIn: rect), with: .foreground) }
+                              if rhythm > 0 {
+                                  let stemX = x + spacing
+                                  let tip = y(d) - spacing * 6
+                                  var stem = Path()
+                                  stem.move(to: CGPoint(x: stemX, y: y(d)))
+                                  stem.addLine(to: CGPoint(x: stemX, y: tip))
+                                  context.stroke(stem, with: .foreground, lineWidth: 1)
+                                  if rhythm > 2 {
+                                      for flag in 0..<(rhythm - 2) {
+                                          let top = tip + CGFloat(flag) * spacing * 1.3
+                                          var curve = Path()
+                                          curve.move(to: CGPoint(x: stemX, y: top))
+                                          curve.addQuadCurve(to: CGPoint(x: stemX + spacing * 1.5, y: top + spacing * 2), control: CGPoint(x: stemX + spacing * 2, y: top + spacing * 0.8))
+                                          context.stroke(curve, with: .foreground, lineWidth: 1.2)
+                                      }
+                                  }
+                              }
                               if [1,3,6,8,10].contains(note % 12) {
                                   context.draw(Text("♯").font(.system(size: spacing*3)), at: CGPoint(x: x-spacing*2, y: y(d)))
                               }
