@@ -405,10 +405,13 @@ workflows:
               }
 
               @Published var songTempo = 1.0
+              @Published var mechanicalChannelMode = false
+              @Published private(set) var songDiagnostics = ""
               @Published private(set) var songDisplayID = UUID()
               func playSong(_ url: URL) {
                   stopPlayback()
                   songDisplayID = UUID()
+                  songDiagnostics = ""
                   let local = localAudio
                   let dest = selectedDestination ?? MIDIGetDestination(0)
                   if local {
@@ -476,6 +479,16 @@ workflows:
                       let lp = eventPriority(lhs.element.3), rp = eventPriority(rhs.element.3)
                       return lp == rp ? lhs.offset < rhs.offset : lp < rp
                   }.map { $0.element }
+                  let attacks = events.filter { $0.3 & 0xF0 == 0x90 }
+                  let sourceChannels = Set(attacks.map { Int($0.3 & 0x0F) + 1 }).sorted()
+                  let velocities = attacks.map { Int($0.2) }
+                  let flatten = !local && mechanicalChannelMode
+                  songDiagnostics = "Source channels: " + sourceChannels.map { String($0) }.joined(separator: ", ") + " · velocity: " + String(velocities.min() ?? 0) + "–" + String(velocities.max() ?? 0) + (flatten ? " · output channel 1" : " · original channels")
+                  if flatten {
+                      // Route both attacks and releases (and sustain) consistently.
+                      // The scheduler counts overlapping pitches on the resulting channel.
+                      events = events.map { ($0.0, $0.1, $0.2, $0.3 & 0xF0) }
+                  }
                   let speed = min(2.0, max(0.25, songTempo))
                   let timeline = events.map { ($0.0 / speed, $0.1, $0.2, $0.3) }
                   playbackUsesLocal = local
@@ -732,6 +745,11 @@ workflows:
                               .disabled(midi.isPlaying)
                           Text(midi.localAudio ? "Playback: internal piano" : "Playback: selected external MIDI device")
                               .font(.caption).foregroundStyle(.secondary)
+                          Toggle("Acoustic piano routing (MIDI channel 1)", isOn: $midi.mechanicalChannelMode)
+                              .disabled(midi.isPlaying || midi.localAudio)
+                          if !midi.songDiagnostics.isEmpty {
+                              Text(midi.songDiagnostics).font(.caption).foregroundStyle(.secondary)
+                          }
                           HStack {
                               Text("Tempo")
                               Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
