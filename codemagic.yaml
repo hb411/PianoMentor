@@ -407,6 +407,11 @@ workflows:
               @Published var songTempo = 1.0
               @Published var mechanicalChannelMode = false
               @Published private(set) var songDiagnostics = ""
+              @Published private(set) var outputDiagnostics = ""
+              private var outputAttempts = 0
+              private var outputFailures = 0
+              private var outputAttacks = 0
+              private var outputReleases = 0
               @Published private(set) var songDisplayID = UUID()
               @Published private(set) var scoreGroups: [[Int]] = []
               @Published private(set) var scorePosition = -1
@@ -415,6 +420,8 @@ workflows:
                   stopPlayback()
                   songDisplayID = UUID()
                   songDiagnostics = ""
+                  outputDiagnostics = ""
+                  outputAttempts = 0; outputFailures = 0; outputAttacks = 0; outputReleases = 0
                   scoreGroups = []
                   scoreDurations = []
                   scorePosition = -1
@@ -434,6 +441,8 @@ workflows:
                   MusicSequenceGetTrackCount(sequence, &count)
                   var events: [(Double, UInt8, UInt8, UInt8)] = []
                   var notation: [Double: [Int: Double]] = [:]
+                  var shortestDuration = Double.infinity
+                  var longestDuration = 0.0
                   for index in 0..<count {
                       var track: MusicTrack?
                       guard MusicSequenceGetIndTrack(sequence, index, &track) == noErr, let track else { continue }
@@ -454,6 +463,8 @@ workflows:
                               if n.channel < 16, n.channel != 9, n.note <= 127, n.velocity > 0, n.velocity <= 127, n.duration.isFinite, n.duration > 0, MusicSequenceGetSecondsForBeats(sequence, beat, &start) == noErr,
                                  MusicSequenceGetSecondsForBeats(sequence, beat + Double(n.duration), &end) == noErr,
                                  start.isFinite, end.isFinite, start >= 0, end > start {
+                                  shortestDuration = min(shortestDuration, end - start)
+                                  longestDuration = max(longestDuration, end - start)
                                   let pitch = Int(n.note)
                                   notation[start, default: [:]][pitch] = max(notation[start]?[pitch] ?? 0, Double(n.duration))
                                   events.append((start, n.note, n.velocity, (0x90 | n.channel)))
@@ -499,6 +510,8 @@ workflows:
                       events = events.map { ($0.0, $0.1, $0.2, $0.3 & 0xF0) }
                   }
                   let speed = min(2.0, max(0.25, songTempo))
+                  songDiagnostics += String(format: " · duration %.0f–%.0f ms", shortestDuration * 1000 / speed, longestDuration * 1000 / speed)
+                  if !local { songDiagnostics += " · destination: " + name(dest) }
                   let timeline = events.map { ($0.0 / speed, $0.1, $0.2, $0.3) }
                   var onsetTimes: [Double] = []
                   var groups: [[Int]] = []
@@ -686,6 +699,13 @@ workflows:
                       _ = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, packet, 0, 1, ptr.baseAddress!)
                   }
                   let result = MIDISendEventList(outputPort, dest, &list)
+                  if playbackDestination == dest {
+                      outputAttempts += 1
+                      if result != noErr { outputFailures += 1 }
+                      else if status & 0xF0 == 0x90 && velocity > 0 { outputAttacks += 1 }
+                      else if status & 0xF0 == 0x80 || (status & 0xF0 == 0x90 && velocity == 0) { outputReleases += 1 }
+                      outputDiagnostics = "CoreMIDI: \(outputAttempts) sends · \(outputAttacks) attacks · \(outputReleases) releases · \(outputFailures) errors"
+                  }
                   if result != noErr {
                       self.status = "MIDI send error: \(result)"
                   }
@@ -778,6 +798,10 @@ workflows:
                               .disabled(midi.isPlaying || midi.localAudio)
                           if !midi.songDiagnostics.isEmpty {
                               Text(midi.songDiagnostics).font(.caption).foregroundStyle(.secondary)
+                          }
+                          if !midi.outputDiagnostics.isEmpty {
+                              Text(midi.outputDiagnostics).font(.caption).monospacedDigit()
+                              Text("Successful sends do not confirm physical key movement.").font(.caption2).foregroundStyle(.secondary)
                           }
                           HStack {
                               Text("Tempo")
