@@ -160,7 +160,7 @@ workflows:
 
           final class MIDIManager: ObservableObject {
               @Published var activeNotes: Set<Int> = []
-              private var held: [UInt32: Int] = [:]
+              private var held: [UInt64: Int] = [:]
               @Published var lastNote: Int? = nil
               @Published var lastVelocity: Int = 0
               @Published var sources: [String] = []
@@ -193,10 +193,10 @@ workflows:
                   MIDIClientCreateWithBlock("PianoMentor" as CFString, &client) { [weak self] _ in
                       DispatchQueue.main.async { self?.scanAndConnect() }
                   }
-                  MIDIInputPortCreate(client, "PianoMentor Input" as CFString, { packetList, readProcRefCon, _ in
+                  MIDIInputPortCreate(client, "PianoMentor Input" as CFString, { packetList, readProcRefCon, sourceRefCon in
                       guard let readProcRefCon else { return }
                       let manager = Unmanaged<MIDIManager>.fromOpaque(readProcRefCon).takeUnretainedValue()
-                      manager.handle(packetList)
+                      manager.handle(packetList, source: UInt32(truncatingIfNeeded: sourceRefCon.map { UInt(bitPattern: $0) } ?? 0))
                   }, Unmanaged.passUnretained(self).toOpaque(), &inputPort)
                   MIDIOutputPortCreate(client, "PianoMentor Output" as CFString, &outputPort)
                   scanAndConnect()
@@ -213,7 +213,7 @@ workflows:
                       let endpoint = MIDIGetSource(i)
                       s.append(name(endpoint))
                       if !connectedSources.contains(endpoint),
-                         MIDIPortConnectSource(inputPort, endpoint, nil) == noErr {
+                         MIDIPortConnectSource(inputPort, endpoint, UnsafeMutableRawPointer(bitPattern: UInt(endpoint))) == noErr {
                           connectedSources.insert(endpoint)
                       }
                   }
@@ -221,6 +221,9 @@ workflows:
                   for i in 0..<MIDIGetNumberOfDestinations() { d.append(name(MIDIGetDestination(i))) }
                   DispatchQueue.main.async {
                       self.sources = s; self.destinations = d
+                      self.held = self.held.filter { currentSources.contains(UInt32($0.key >> 16)) }
+                      self.activeNotes = Set(self.held.values)
+                      if let last = self.lastNote, !self.activeNotes.contains(last) { self.lastNote = self.activeNotes.max() }
                       self.destinationIDs = (0..<MIDIGetNumberOfDestinations()).map { MIDIGetDestination($0) }
                       let lostPlayback = self.playbackDestination.map { !self.destinationIDs.contains($0) } ?? false
                       let lostTouch = self.touchDestination.map { !self.destinationIDs.contains($0) } ?? false
@@ -239,8 +242,8 @@ workflows:
                   return value?.takeRetainedValue() as String? ?? "MIDI Device"
               }
 
-              private func handle(_ packetList: UnsafePointer<MIDIPacketList>) {
-                  var events: [(UInt32, Int, Int, Bool)] = []
+              private func handle(_ packetList: UnsafePointer<MIDIPacketList>, source: UInt32) {
+                  var events: [(UInt64, Int, Int, Bool)] = []
                   guard let packetOffset = MemoryLayout<MIDIPacketList>.offset(of: \.packet),
                         let dataOffset = MemoryLayout<MIDIPacket>.offset(of: \.data) else { return }
                   var packet = UnsafeRawPointer(packetList).advanced(by: packetOffset).assumingMemoryBound(to: MIDIPacket.self)
@@ -272,8 +275,18 @@ workflows:
                               let note = Int(bytes[i])
                               let velocity = Int(bytes[i + 1])
                               let channel = UInt32(status & 0x0F)
-                              let key = (channel << 8) | UInt32(note)
+                              let key = (UInt64(source) << 16) | (UInt64(channel) << 8) | UInt64(note)
                               events.append((key, note, velocity, kind == 0x90 && velocity > 0))
+                              i += 2
+                          } else if kind == 0xB0 {
+                              guard i + 1 < bytes.count else { break }
+                              if bytes[i] & 0x80 != 0 { runningStatus = 0; continue }
+                              if bytes[i + 1] & 0x80 != 0 { i += 1; runningStatus = 0; continue }
+                              let controller = bytes[i]
+                              if controller == 120 || controller == 123 {
+                                  let key = (UInt64(source) << 16) | (UInt64(status & 0x0F) << 8)
+                                  events.append((key, -1, 0, false))
+                              }
                               i += 2
                           } else if kind == 0xC0 || kind == 0xD0 {
                               if i < bytes.count && bytes[i] & 0x80 == 0 { i += 1 }
@@ -296,7 +309,10 @@ workflows:
                   guard !events.isEmpty else { return }
                   DispatchQueue.main.async {
                       for (key, note, velocity, on) in events {
-                          if on {
+                          guard self.connectedSources.contains(UInt32(key >> 16)) else { continue }
+                          if note == -1 {
+                              self.held = self.held.filter { ($0.key >> 8) != (key >> 8) }
+                          } else if on {
                               self.held[key] = note
                               self.lastNote = note
                               self.lastVelocity = velocity
