@@ -325,13 +325,14 @@ workflows:
               private let engine = AVAudioEngine()
               private let sampler = AVAudioUnitSampler()
               private var audioReady = false
+              @Published private(set) var heldTouchNotes: Set<Int> = []
               private var touchNotes: Set<UInt8> = []
               private var touchDestination: MIDIEndpointRef?
               private var touchUsesLocal = false
               func touchOn(_ note: UInt8) {
                   guard !touchNotes.contains(note) else { return }
                   if isPlaying { stopPlayback() }
-                  if touchNotes.isEmpty { touchUsesLocal = localAudio }
+                  if touchNotes.isEmpty { touchUsesLocal = localAudio || MIDIGetNumberOfDestinations() == 0 }
                   if touchUsesLocal {
                       do { try configureAudio() } catch { status = error.localizedDescription; return }
                       sampler.startNote(note, withVelocity: 85, onChannel: 0)
@@ -343,14 +344,14 @@ workflows:
                       send(status: 0x90, note: note, velocity: 85, to: dest)
                   }
                   touchNotes.insert(note)
-                  playbackNotes = Set(touchNotes.map(Int.init))
+                  heldTouchNotes = Set(touchNotes.map(Int.init))
               }
               func touchOff(_ note: UInt8) {
                   guard touchNotes.remove(note) != nil else { return }
                   if touchUsesLocal { sampler.stopNote(note, onChannel: 0) }
                   else if let dest = touchDestination { send(status: 0x80, note: note, velocity: 0, to: dest) }
                   if touchNotes.isEmpty { touchDestination = nil }
-                  playbackNotes = Set(touchNotes.map(Int.init))
+                  heldTouchNotes = Set(touchNotes.map(Int.init))
               }
 
               func configureAudio() throws {
@@ -951,7 +952,7 @@ workflows:
                       HStack {
                           VStack(alignment: .leading) {
                               Text("PianoMentor").font(.largeTitle.bold())
-                              Text("Disklavier ENSPIRE · Hardware Test").foregroundStyle(.secondary)
+                              Text("Free Play · Disklavier ENSPIRE").foregroundStyle(.secondary)
                           }
                           Spacer()
                           Text(midi.status).padding(.horizontal, 14).padding(.vertical, 8).background(.thinMaterial).clipShape(Capsule())
@@ -959,7 +960,8 @@ workflows:
                       .padding(.horizontal)
 
                       Spacer()
-                      let shownNotes = midi.activeNotes.union(midi.playbackNotes)
+                      let shownNotes = midi.activeNotes.union(midi.heldTouchNotes)
+                      let keyboardNotes = shownNotes.union(midi.playbackNotes)
                       Text(chordName(shownNotes) ?? " ")
                           .font(.title.bold())
                           .lineLimit(1)
@@ -977,7 +979,7 @@ workflows:
 
                       LivePitchStaff(notes: shownNotes, liveMode: true).frame(maxWidth: .infinity).frame(height: 150).padding(.horizontal)
                       Text("Live notation · currently held notes").font(.caption2).foregroundStyle(.secondary)
-                      KeyboardView(activeNotes: midi.activeNotes.union(midi.playbackNotes), onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
+                      KeyboardView(activeNotes: keyboardNotes, onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
                           .frame(height: 190).padding(.horizontal)
 
                       Button { midi.playC4() } label: {
