@@ -292,9 +292,20 @@ workflows:
                               if i < bytes.count && bytes[i] & 0x80 == 0 { i += 1 }
                               else { runningStatus = 0 }
                           } else if status >= 0xF0 {
-                              // System messages are irrelevant to keyboard note tracking.
-                              // Stop parsing this packet rather than risk treating payload bytes as notes.
-                              break
+                              // System common cancels running status, but later channel messages
+                              // in this packet must still be processed (especially note-offs).
+                              runningStatus = 0
+                              if status == 0xF0 {
+                                  // Skip SysEx payload until EOX or another explicit status.
+                                  while i < bytes.count && bytes[i] & 0x80 == 0 { i += 1 }
+                                  if i < bytes.count && bytes[i] == 0xF7 { i += 1 }
+                              } else {
+                                  let count = status == 0xF2 ? 2 : (status == 0xF1 || status == 0xF3 ? 1 : 0)
+                                  for _ in 0..<count {
+                                      guard i < bytes.count, bytes[i] & 0x80 == 0 else { break }
+                                      i += 1
+                                  }
+                              }
                           } else {
                               // Skip only actual data bytes; preserve a following status.
                               for _ in 0..<2 {
