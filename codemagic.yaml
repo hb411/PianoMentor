@@ -161,6 +161,16 @@ workflows:
           final class MIDIManager: ObservableObject {
               @Published var activeNotes: Set<Int> = []
               private var held: [UInt64: Int] = [:]
+              @Published private(set) var inputDiagnostics = "No note messages received"
+              private var inputAttacks = 0
+              private var inputReleases = 0
+              private var inputResets = 0
+              private var inputChannels: Set<Int> = []
+              func resetInputDiagnostics() {
+                  inputAttacks = 0; inputReleases = 0; inputResets = 0
+                  inputChannels.removeAll()
+                  inputDiagnostics = "No note messages received"
+              }
               @Published var lastNote: Int? = nil
               @Published var lastVelocity: Int = 0
               @Published var sources: [String] = []
@@ -321,13 +331,17 @@ workflows:
                   DispatchQueue.main.async {
                       for (key, note, velocity, on) in events {
                           guard self.connectedSources.contains(UInt32(key >> 16)) else { continue }
+                          self.inputChannels.insert(Int((key >> 8) & 0x0F) + 1)
                           if note == -1 {
+                              self.inputResets += 1
                               self.held = self.held.filter { ($0.key >> 8) != (key >> 8) }
                           } else if on {
+                              self.inputAttacks += 1
                               self.held[key] = note
                               self.lastNote = note
                               self.lastVelocity = velocity
                           } else {
+                              self.inputReleases += 1
                               self.held.removeValue(forKey: key)
                           }
                       }
@@ -336,6 +350,8 @@ workflows:
                           self.lastNote = self.activeNotes.max()
                       }
                       self.status = "MIDI input · \(self.activeNotes.count) held"
+                      let channels = self.inputChannels.sorted().map { String($0) }.joined(separator: ", ")
+                      self.inputDiagnostics = "Input: \(self.inputAttacks) attacks · \(self.inputReleases) releases · \(self.inputResets) resets · channels \(channels) · source \(self.name(source))"
                   }
               }
 
@@ -1031,6 +1047,8 @@ workflows:
                           VStack(alignment: .leading) {
                               Text("INPUT").font(.caption.bold()).foregroundStyle(.secondary)
                               Text(midi.sources.isEmpty ? "None" : midi.sources.joined(separator: ", "))
+                              Text(midi.inputDiagnostics).font(.caption2).monospacedDigit()
+                              Button("Reset input counters") { midi.resetInputDiagnostics() }
                           }
                           VStack(alignment: .leading) {
                               Text("OUTPUT").font(.caption.bold()).foregroundStyle(.secondary)
