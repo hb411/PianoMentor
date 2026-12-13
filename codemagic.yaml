@@ -1238,12 +1238,15 @@ workflows:
               let durations: [[Double]]
               let position: Int
               private let pageSize = 8
+              private var windowStart: Int {
+                  min(max(0, position - 2), max(0, groups.count - pageSize))
+              }
               private func degree(_ note: Int) -> Int {
                   (note / 12 - 1) * 7 + [0,0,1,1,2,3,3,4,4,5,5,6][note % 12]
               }
               var body: some View {
                   Canvas { context, size in
-                      let start = max(0, position) / pageSize * pageSize
+                      let start = windowStart
                       let width = max(1, (size.width - 44) / CGFloat(pageSize))
                       let spacing = min(5, size.height / 60)
                       func y(_ d: Int) -> CGFloat { size.height / 2 + CGFloat(28 - d) * spacing }
@@ -1253,7 +1256,7 @@ workflows:
                           p.addLine(to: CGPoint(x: x2, y: y(d)))
                           context.stroke(p, with: .foreground, lineWidth: 0.8)
                       }
-                      if position >= start && position < groups.count {
+                      if position >= start && position < groups.count && position - start < pageSize {
                           let x = 44 + CGFloat(position - start) * width
                           context.fill(Path(CGRect(x: x, y: 0, width: width, height: size.height)), with: .color(.blue.opacity(0.18)))
                       }
