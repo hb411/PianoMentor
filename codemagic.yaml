@@ -258,18 +258,18 @@ workflows:
                         let dataOffset = MemoryLayout<MIDIPacket>.offset(of: \.data) else { return }
                   var packet = UnsafeRawPointer(packetList).advanced(by: packetOffset).assumingMemoryBound(to: MIDIPacket.self)
 
+                  // Running status belongs to the MIDI stream, not the individual packet.
+                  var runningStatus: UInt8 = 0
                   for _ in 0..<packetList.pointee.numPackets {
                       let data = UnsafeRawPointer(packet).advanced(by: dataOffset).assumingMemoryBound(to: UInt8.self)
                       // MIDI real-time bytes may appear between any two channel-message bytes.
                       // They do not cancel running status or consume note/velocity positions.
                       let bytes = Array(UnsafeBufferPointer(start: data, count: Int(packet.pointee.length))).filter { $0 < 0xF8 }
                       var i = 0
-                      var runningStatus: UInt8 = 0
-
                       while i < bytes.count {
                           var status = bytes[i]
                           if status & 0x80 != 0 {
-                              runningStatus = status
+                              runningStatus = status < 0xF0 ? status : 0
                               i += 1
                           } else {
                               guard runningStatus != 0 else { i += 1; continue }
