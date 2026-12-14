@@ -653,11 +653,11 @@ workflows:
               func playChord() { playSequence([[60, 64, 67]]) }
               func playPassage() { playSequence([[60], [64], [67], [72], [67], [64], [60]], duration: 0.35) }
               // Controlled mechanical test: eight separate attacks, same channel and velocity.
-              func playMechanicalProbe() { playSequence([[48], [52], [55], [60], [64], [67], [72], [76]], duration: 0.7) }
+              func playMechanicalProbe() { playSequence([[48], [52], [55], [60], [64], [67], [72], [76]], duration: 0.7, forceExternal: true, gap: 0.4) }
 
-              func playSequence(_ steps: [[UInt8]], duration: Double = 0.7) {
+              func playSequence(_ steps: [[UInt8]], duration: Double = 0.7, forceExternal: Bool = false, gap: Double = 0) {
                   stopPlayback()
-                  let local = localAudio
+                  let local = localAudio && !forceExternal
                   let dest = selectedDestination ?? MIDIGetDestination(0)
                   if local {
                       do { try configureAudio() }
@@ -672,7 +672,7 @@ workflows:
                   let delay = local ? 0 : visualDelay
                   outputAttempts = 0; outputFailures = 0; outputAttacks = 0; outputReleases = 0
                   outputDiagnostics = ""
-                  songDiagnostics = local ? "Local test · velocity 75" : "Test · channel 1 · velocity 75 · destination: " + name(dest)
+                  songDiagnostics = (local ? "Local test · velocity 75" : "Test · channel 1 · velocity 75 · destination: " + name(dest)) + String(format: " · hold %.0f ms · gap %.0f ms", duration * 1000, gap * 1000)
                   func advance(_ index: Int) {
                       guard generation == self.playbackGeneration else { return }
                       guard index < steps.count else { self.stopPlayback(); return }
@@ -698,7 +698,14 @@ workflows:
                           // The next step replaces them; the final step remains as a playback result until
                           // the user plays the Yamaha or starts another playback.
                           if index + 1 < steps.count {
-                              advance(index + 1)
+                              if gap > 0 {
+                                  DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                                      guard let self, generation == self.playbackGeneration else { return }
+                                      self.playbackNotes = []
+                                      self.lastPlaybackNotes = []
+                                  }
+                                  DispatchQueue.main.asyncAfter(deadline: .now() + gap) { advance(index + 1) }
+                              } else { advance(index + 1) }
                           } else {
                               self.playbackDestination = nil
                               DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
