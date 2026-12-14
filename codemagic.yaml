@@ -652,6 +652,8 @@ workflows:
               func playC4() { playSequence([[60]]) }
               func playChord() { playSequence([[60, 64, 67]]) }
               func playPassage() { playSequence([[60], [64], [67], [72], [67], [64], [60]], duration: 0.35) }
+              // Controlled mechanical test: eight separate attacks, same channel and velocity.
+              func playMechanicalProbe() { playSequence([[48], [52], [55], [60], [64], [67], [72], [76]], duration: 0.7) }
 
               func playSequence(_ steps: [[UInt8]], duration: Double = 0.7) {
                   stopPlayback()
@@ -668,6 +670,9 @@ workflows:
                   isPlaying = true
                   let generation = playbackGeneration
                   let delay = local ? 0 : visualDelay
+                  outputAttempts = 0; outputFailures = 0; outputAttacks = 0; outputReleases = 0
+                  outputDiagnostics = ""
+                  songDiagnostics = local ? "Local test · velocity 75" : "Test · channel 1 · velocity 75 · destination: " + name(dest)
                   func advance(_ index: Int) {
                       guard generation == self.playbackGeneration else { return }
                       guard index < steps.count else { self.stopPlayback(); return }
@@ -1009,6 +1014,10 @@ workflows:
                           Button("MIDI Library") { musicLibrary = true }
                           Button("Play C major chord") { midi.playChord() }
                           Button("Play short passage") { midi.playPassage() }
+                          Button("Test eight mechanical keys") { midi.playMechanicalProbe() }
+                          if !midi.outputDiagnostics.isEmpty {
+                              Text(midi.outputDiagnostics).font(.caption2).monospacedDigit()
+                          }
                           Button("Stop", role: .destructive) { midi.stopPlayback() }
                       }.buttonStyle(.bordered)
 
