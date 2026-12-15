@@ -165,9 +165,12 @@ workflows:
               private var inputAttacks = 0
               private var inputReleases = 0
               private var inputResets = 0
+              private var inputRepeatedAttacks = 0
+              private var inputUnmatchedReleases = 0
               private var inputChannels: Set<Int> = []
               func resetInputDiagnostics() {
                   inputAttacks = 0; inputReleases = 0; inputResets = 0
+                  inputRepeatedAttacks = 0; inputUnmatchedReleases = 0
                   inputChannels.removeAll()
                   inputDiagnostics = "No note messages received"
               }
@@ -310,12 +313,13 @@ workflows:
                               self.held = self.held.filter { ($0.key >> 8) != (key >> 8) }
                           } else if on {
                               self.inputAttacks += 1
+                              if self.held[key] != nil { self.inputRepeatedAttacks += 1 }
                               self.held[key] = note
                               self.lastNote = note
                               self.lastVelocity = velocity
                           } else {
                               self.inputReleases += 1
-                              self.held.removeValue(forKey: key)
+                              if self.held.removeValue(forKey: key) == nil { self.inputUnmatchedReleases += 1 }
                           }
                       }
                       self.activeNotes = Set(self.held.values)
@@ -324,7 +328,7 @@ workflows:
                       }
                       self.status = "MIDI input · \(self.activeNotes.count) held"
                       let channels = self.inputChannels.sorted().map { String($0) }.joined(separator: ", ")
-                      self.inputDiagnostics = "Input: \(self.inputAttacks) attacks · \(self.inputReleases) releases · \(self.inputResets) resets · channels \(channels) · source \(self.name(source))"
+                      self.inputDiagnostics = "Input: \(self.inputAttacks) attacks · \(self.inputReleases) releases · \(self.inputResets) resets · repeated \(self.inputRepeatedAttacks) · unmatched off \(self.inputUnmatchedReleases) · channels \(channels) · source \(self.name(source))"
                   }
               }
 
@@ -1013,8 +1017,8 @@ workflows:
                           .minimumScaleFactor(0.3)
                           .frame(height: 54)
                           .frame(maxWidth: .infinity)
-                      Text(midi.lastNote == nil ? "Play a key on the Yamaha" : "MIDI note \(midi.lastNote!) · velocity \(midi.lastVelocity)")
-                          .font(.title3).foregroundStyle(.secondary)
+                      Text(midi.lastNote.map { "MIDI note \($0) · velocity \(midi.lastVelocity)" } ?? "Play the touchscreen or a MIDI keyboard")
+                          .font(.title3).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.6).frame(height: 28)
 
                       LivePitchStaff(notes: shownNotes, liveMode: true).frame(maxWidth: .infinity).frame(height: 150).padding(.horizontal)
                       Text("Live notation · currently held notes").font(.caption2).foregroundStyle(.secondary)
