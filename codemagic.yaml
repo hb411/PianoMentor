@@ -864,9 +864,11 @@ workflows:
                               .font(.title2.bold()).lineLimit(1).frame(height: 32)
                           Text(midi.playbackNotes.sorted().map { noteName($0) }.joined(separator: " – "))
                               .font(.headline).monospacedDigit().lineLimit(1).frame(height: 26)
-                          SongCursorStaff(groups: midi.scoreGroups, durations: midi.scoreDurations, position: midi.scorePosition)
-                              .id(midi.songDisplayID).frame(maxWidth: .infinity).frame(height: 170)
-                          KeyboardView(activeNotes: midi.playbackNotes).frame(height: 120)
+                          VStack(spacing: 8) {
+                              SongCursorStaff(groups: midi.scoreGroups, durations: midi.scoreDurations, position: midi.scorePosition)
+                                  .id(midi.songDisplayID).frame(maxWidth: .infinity).frame(height: 170)
+                              KeyboardView(activeNotes: midi.playbackNotes).frame(height: 120)
+                          }.frame(maxWidth: .infinity)
                           Text(midi.status).font(.caption)
                           Text("MIDI pitch and duration preview; rhythm rounded to nearest basic note value.").font(.footnote).foregroundStyle(.secondary)
                       }
@@ -1256,7 +1258,8 @@ workflows:
               let position: Int
               private let pageSize = 8
               private var windowStart: Int {
-                  min(max(0, position - 2), max(0, groups.count - pageSize))
+                  // Keep columns stationary until the cursor crosses a page boundary.
+                  max(0, position) / pageSize * pageSize
               }
               private func degree(_ note: Int) -> Int {
                   (note / 12 - 1) * 7 + [0,0,1,1,2,3,3,4,4,5,5,6][note % 12]
@@ -1265,7 +1268,7 @@ workflows:
                   Canvas { context, size in
                       let start = windowStart
                       let width = max(1, (size.width - 44) / CGFloat(pageSize))
-                      let spacing = min(5, size.height / 60)
+                      let spacing = max(0.5, min(5, size.height / 64))
                       func y(_ d: Int) -> CGFloat { size.height / 2 + CGFloat(28 - d) * spacing }
                       func line(_ x1: CGFloat, _ x2: CGFloat, _ d: Int) {
                           var p = Path()
