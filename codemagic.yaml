@@ -428,6 +428,7 @@ workflows:
               @Published var songTempo = 1.0
               @Published var mechanicalChannelMode = false
               @Published var mechanicalVelocityTest = false
+              @Published var mechanicalDurationTest = false
               @Published private(set) var songDiagnostics = ""
               @Published private(set) var outputDiagnostics = ""
               private var outputAttempts = 0
@@ -538,7 +539,18 @@ workflows:
                   if !local { songDiagnostics += " · destination: " + name(dest) }
                   let velocityTest = !local && mechanicalVelocityTest
                   if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
-                  let timeline = events.map { ($0.0 / speed, $0.1, velocityTest && $0.3 & 0xF0 == 0x90 ? UInt8(75) : $0.2, $0.3) }
+                  var timeline = events.map { ($0.0 / speed, $0.1, velocityTest && $0.3 & 0xF0 == 0x90 ? UInt8(75) : $0.2, $0.3) }
+                  if !local && mechanicalDurationTest {
+                      // Isolate mechanical timing using the known probe's 700 ms hold and 400 ms gap.
+                      // Preserve every attack's pitch, velocity and routed channel; omit pedal in this test.
+                      let probeAttacks = timeline.filter { $0.3 & 0xF0 == 0x90 }
+                      timeline = probeAttacks.enumerated().flatMap { index, event -> [(Double, UInt8, UInt8, UInt8)] in
+                          let start = Double(index) * 1.1
+                          return [(start, event.1, event.2, event.3),
+                                  (start + 0.7, event.1, 0, 0x80 | (event.3 & 0x0F))]
+                      }
+                      songDiagnostics += " · serialized diagnostic: 700 ms hold / 400 ms gap, no pedal"
+                  }
                   var onsetTimes: [Double] = []
                   var groups: [[Int]] = []
                   for event in timeline where event.3 & 0xF0 == 0x90 {
@@ -551,7 +563,7 @@ workflows:
                   }
                   scoreGroups = groups.map { Array(Set($0)).sorted() }
                   let notationTimes = notation.keys.sorted()
-                  scoreDurations = notationTimes.map { time in
+                  scoreDurations = !local && mechanicalDurationTest ? groups.map { _ in [1.0] } : notationTimes.map { time in
                       let pitches = notation[time] ?? [:]
                       return pitches.keys.sorted().map { pitches[$0] ?? 1 }
                   }
@@ -840,6 +852,8 @@ workflows:
                           Text(midi.localAudio ? "Playback: internal piano" : "Playback: selected external MIDI device")
                               .font(.caption).foregroundStyle(.secondary)
                           Toggle("Acoustic piano routing (MIDI channel 1)", isOn: $midi.mechanicalChannelMode)
+                          Toggle("Mechanical diagnostic: serialized song attacks", isOn: $midi.mechanicalDurationTest)
+                              .disabled(midi.isPlaying || midi.localAudio)
                           Toggle("Mechanical diagnostic: fixed velocity 75", isOn: $midi.mechanicalVelocityTest)
                               .disabled(midi.isPlaying || midi.localAudio)
                           if !midi.songDiagnostics.isEmpty {
