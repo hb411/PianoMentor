@@ -427,6 +427,7 @@ workflows:
 
               @Published var songTempo = 1.0
               @Published var mechanicalChannelMode = false
+              @Published var mechanicalVelocityTest = false
               @Published private(set) var songDiagnostics = ""
               @Published private(set) var outputDiagnostics = ""
               private var outputAttempts = 0
@@ -535,7 +536,9 @@ workflows:
                   let speed = min(2.0, max(0.25, songTempo))
                   songDiagnostics += String(format: " · duration %.0f–%.0f ms", shortestDuration * 1000 / speed, longestDuration * 1000 / speed)
                   if !local { songDiagnostics += " · destination: " + name(dest) }
-                  let timeline = events.map { ($0.0 / speed, $0.1, $0.2, $0.3) }
+                  let velocityTest = !local && mechanicalVelocityTest
+                  if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
+                  let timeline = events.map { ($0.0 / speed, $0.1, velocityTest && $0.3 & 0xF0 == 0x90 ? UInt8(75) : $0.2, $0.3) }
                   var onsetTimes: [Double] = []
                   var groups: [[Int]] = []
                   for event in timeline where event.3 & 0xF0 == 0x90 {
@@ -837,6 +840,7 @@ workflows:
                           Text(midi.localAudio ? "Playback: internal piano" : "Playback: selected external MIDI device")
                               .font(.caption).foregroundStyle(.secondary)
                           Toggle("Acoustic piano routing (MIDI channel 1)", isOn: $midi.mechanicalChannelMode)
+                          Toggle("Mechanical diagnostic: fixed velocity 75", isOn: $midi.mechanicalVelocityTest)
                               .disabled(midi.isPlaying || midi.localAudio)
                           if !midi.songDiagnostics.isEmpty {
                               Text(midi.songDiagnostics).font(.caption).foregroundStyle(.secondary)
