@@ -870,7 +870,7 @@ workflows:
                               .font(.headline).monospacedDigit().lineLimit(1).frame(height: 26)
                           VStack(spacing: 8) {
                               SongCursorStaff(groups: midi.scoreGroups, durations: midi.scoreDurations, position: midi.scorePosition)
-                                  .id(midi.songDisplayID).frame(maxWidth: .infinity).frame(height: 170)
+                                  .id(midi.songDisplayID).frame(maxWidth: .infinity).frame(height: 300)
                               KeyboardView(activeNotes: midi.playbackNotes).frame(height: 120)
                           }.frame(maxWidth: .infinity)
                           Text(midi.status).font(.caption)
@@ -1020,7 +1020,7 @@ workflows:
                       Text(midi.lastNote.map { "MIDI note \($0) · velocity \(midi.lastVelocity)" } ?? "Play the touchscreen or a MIDI keyboard")
                           .font(.title3).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.6).frame(height: 28)
 
-                      LivePitchStaff(notes: shownNotes, liveMode: true).frame(maxWidth: .infinity).frame(height: 150).padding(.horizontal)
+                      LivePitchStaff(notes: keyboardNotes, liveMode: true).frame(maxWidth: .infinity).frame(height: 260).padding(.horizontal)
                       Text("Live notation · currently held notes").font(.caption2).foregroundStyle(.secondary)
                       KeyboardView(activeNotes: keyboardNotes, onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
                           .frame(height: 190).padding(.horizontal)
@@ -1272,7 +1272,7 @@ workflows:
                   Canvas { context, size in
                       let start = windowStart
                       let width = max(1, (size.width - 44) / CGFloat(pageSize))
-                      let spacing = max(0.5, min(5, size.height / 64))
+                      let spacing = max(0.5, min(10, size.height / 64))
                       func y(_ d: Int) -> CGFloat { size.height / 2 + CGFloat(28 - d) * spacing }
                       func line(_ x1: CGFloat, _ x2: CGFloat, _ d: Int) {
                           var p = Path()
@@ -1285,8 +1285,8 @@ workflows:
                           context.fill(Path(CGRect(x: x, y: 0, width: width, height: size.height)), with: .color(.blue.opacity(0.18)))
                       }
                       for d in [18,20,22,24,26,30,32,34,36,38] { line(0, size.width, d) }
-                      context.draw(Text("𝄞").font(.system(size: 32)), at: CGPoint(x: 18, y: y(32)))
-                      context.draw(Text("𝄢").font(.system(size: 26)), at: CGPoint(x: 18, y: y(24)))
+                      context.draw(Text("𝄞").font(.system(size: spacing * 8)), at: CGPoint(x: 18, y: y(32)))
+                      context.draw(Text("𝄢").font(.system(size: spacing * 6.5)), at: CGPoint(x: 18, y: y(24)))
                       for (column, group) in groups.dropFirst(start).prefix(pageSize).enumerated() {
                           let x = 44 + (CGFloat(column) + 0.5) * width
                           for (noteIndex, note) in group.enumerated() where (21...108).contains(note) {
@@ -1380,7 +1380,7 @@ workflows:
                       let visible = groups.flatMap { $0.map(\.note) }
                       let low = liveMode ? 5 : min(18, visible.map { step($0) }.min() ?? 18)
                       let high = liveMode ? 56 : max(38, visible.map { step($0) }.max() ?? 38)
-                      let spacing = max(0.5, min(6, size.height / CGFloat(high - low + 8), (size.width - 58) / 24))
+                      let spacing = max(0.5, min(12, size.height / CGFloat(high - low + 8), (size.width - 58) / 24))
                       func y(_ degree: Int) -> CGFloat {
                           size.height / 2 + (CGFloat(high + low) / 2 - CGFloat(degree)) * spacing
                       }
