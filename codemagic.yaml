@@ -352,7 +352,7 @@ workflows:
               func touchOn(_ note: UInt8) {
                   guard !touchNotes.contains(note) else { return }
                   if isPlaying { stopPlayback() }
-                  if touchNotes.isEmpty { touchUsesLocal = localAudio || MIDIGetNumberOfDestinations() == 0 }
+                  if touchNotes.isEmpty { touchUsesLocal = true }
                   if touchUsesLocal {
                       do { try configureAudio() } catch { status = error.localizedDescription; return }
                       sampler.startNote(note, withVelocity: 85, onChannel: 0)
@@ -1013,7 +1013,7 @@ workflows:
                       HStack {
                           VStack(alignment: .leading) {
                               Text("PianoMentor").font(.largeTitle.bold())
-                              Text("Free Play · Disklavier ENSPIRE").foregroundStyle(.secondary)
+                              Text("Free Play · Offline touchscreen piano").foregroundStyle(.secondary)
                           }
                           Spacer()
                           Text(midi.status).padding(.horizontal, 14).padding(.vertical, 8).background(.thinMaterial).clipShape(Capsule())
