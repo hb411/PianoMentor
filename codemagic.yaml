@@ -1022,7 +1022,6 @@ workflows:
 
                       Spacer()
                       let shownNotes = midi.activeNotes.union(midi.heldTouchNotes)
-                      let keyboardNotes = shownNotes.union(midi.playbackNotes)
                       Text(chordName(shownNotes) ?? " ")
                           .font(.title.bold())
                           .lineLimit(1)
@@ -1038,9 +1037,9 @@ workflows:
                       Text(midi.lastNote.map { "MIDI note \($0) · velocity \(midi.lastVelocity)" } ?? "Play the touchscreen or a MIDI keyboard")
                           .font(.title3).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.6).frame(height: 28)
 
-                      LivePitchStaff(notes: keyboardNotes, liveMode: true).frame(maxWidth: .infinity).frame(height: 260).padding(.horizontal)
+                      LivePitchStaff(notes: shownNotes, liveMode: true).frame(maxWidth: .infinity).frame(height: 320).padding(.horizontal)
                       Text("Live notation · currently held notes").font(.caption2).foregroundStyle(.secondary)
-                      KeyboardView(activeNotes: keyboardNotes, onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
+                      KeyboardView(activeNotes: shownNotes, onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
                           .frame(height: 190).padding(.horizontal)
 
                       Button { midi.playC4() } label: {
@@ -1476,7 +1475,7 @@ workflows:
                       guard !Task.isCancelled else { return }
                       attacks.removeAll()
                   }
-                  .accessibilityLabel("Inferred rhythmic staff at reference 120 BPM, simultaneous notes stacked")
+                  .accessibilityLabel(liveMode ? "Currently held pitches, simultaneous notes stacked" : "Inferred rhythmic staff at reference 120 BPM, simultaneous notes stacked")
               }
           }
 
