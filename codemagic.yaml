@@ -549,17 +549,14 @@ workflows:
                   if !local { songDiagnostics += " · destination: " + name(dest) }
                   let velocityTest = !local && mechanicalVelocityTest
                   if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
-                  var timeline = events.map { ($0.0 / speed, $0.1, velocityTest && $0.3 & 0xF0 == 0x90 ? UInt8(75) : $0.2, $0.3) }
+                  let timeline = events.map { ($0.0 / speed, $0.1, velocityTest && $0.3 & 0xF0 == 0x90 ? UInt8(75) : $0.2, $0.3) }
                   if !local && mechanicalDurationTest {
-                      // Isolate mechanical timing using the known probe's 700 ms hold and 400 ms gap.
-                      // Preserve every attack's pitch, velocity and routed channel; omit pedal in this test.
-                      let probeAttacks = timeline.filter { $0.3 & 0xF0 == 0x90 }
-                      timeline = probeAttacks.enumerated().flatMap { index, event -> [(Double, UInt8, UInt8, UInt8)] in
-                          let start = Double(index) * 1.1
-                          return [(start, event.1, event.2, event.3),
-                                  (start + 0.7, event.1, 0, 0x80 | (event.3 & 0x0F))]
-                      }
-                      songDiagnostics += " · serialized diagnostic: 700 ms hold / 400 ms gap, no pedal"
+                      // Run imported pitches through the exact hardware-proven probe scheduler.
+                      // This deliberately isolates channel, velocity, pedal and absolute-time scheduling.
+                      let probeSteps = timeline.filter { $0.3 & 0xF0 == 0x90 }.map { [$0.1] }
+                      playSequence(probeSteps, duration: 0.7, forceExternal: true, gap: 0.4)
+                      songDiagnostics += " · imported pitches via probe scheduler · channel 1 / velocity 75"
+                      return
                   }
                   var onsetTimes: [Double] = []
                   var groups: [[Int]] = []
@@ -573,7 +570,7 @@ workflows:
                   }
                   scoreGroups = groups.map { Array(Set($0)).sorted() }
                   let notationTimes = notation.keys.sorted()
-                  scoreDurations = !local && mechanicalDurationTest ? groups.map { _ in [1.0] } : notationTimes.map { time in
+                  scoreDurations = notationTimes.map { time in
                       let pitches = notation[time] ?? [:]
                       return pitches.keys.sorted().map { pitches[$0] ?? 1 }
                   }
