@@ -1412,8 +1412,8 @@ workflows:
                           groups = Array(groups.suffix(4))
                       }
                       let visible = groups.flatMap { $0.map(\.note) }
-                      let low = liveMode ? 5 : min(18, visible.map { step($0) }.min() ?? 18)
-                      let high = liveMode ? 56 : max(38, visible.map { step($0) }.max() ?? 38)
+                      let low = min(18, visible.map { step($0) }.min() ?? 18)
+                      let high = max(38, visible.map { step($0) }.max() ?? 38)
                       let spacing = max(0.5, min(12, size.height / CGFloat(high - low + 8), (size.width - 58) / 24))
                       func y(_ degree: Int) -> CGFloat {
                           size.height / 2 + (CGFloat(high + low) / 2 - CGFloat(degree)) * spacing
