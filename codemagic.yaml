@@ -1031,7 +1031,7 @@ workflows:
                       .padding(.horizontal)
 
                       Spacer()
-                      let shownNotes = midi.activeNotes.union(midi.heldTouchNotes)
+                      let shownNotes = midi.activeNotes.union(midi.heldTouchNotes).union(midi.playbackNotes)
                       Text(chordName(shownNotes) ?? " ")
                           .font(.title.bold())
                           .lineLimit(1)
