@@ -162,6 +162,8 @@ workflows:
               @Published var activeNotes: Set<Int> = []
               private var held: [UInt64: Int] = [:]
               @Published private(set) var inputDiagnostics = "No note messages received"
+              private var inputPackets = 0
+              private var inputBytes = 0
               private var inputAttacks = 0
               private var inputReleases = 0
               private var inputResets = 0
@@ -169,6 +171,7 @@ workflows:
               private var inputUnmatchedReleases = 0
               private var inputChannels: Set<Int> = []
               func resetInputDiagnostics() {
+                  inputPackets = 0; inputBytes = 0
                   inputAttacks = 0; inputReleases = 0; inputResets = 0
                   inputRepeatedAttacks = 0; inputUnmatchedReleases = 0
                   inputChannels.removeAll()
@@ -272,7 +275,10 @@ workflows:
 
                   // Parse the callback as one byte stream: a channel message can span packets.
                   var bytes: [UInt8] = []
-                  for _ in 0..<packetList.pointee.numPackets {
+                  let packetCount = Int(packetList.pointee.numPackets)
+                  var byteCount = 0
+                  for _ in 0..<packetCount {
+                      byteCount += Int(packet.pointee.length)
                       let data = UnsafeRawPointer(packet).advanced(by: dataOffset).assumingMemoryBound(to: UInt8.self)
                       bytes.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(packet.pointee.length)).filter { $0 < 0xF8 })
                       packet = UnsafePointer(MIDIPacketNext(UnsafeMutablePointer(mutating: packet)))
@@ -303,9 +309,13 @@ workflows:
                   inputParserStates[source] = state
                   inputParserLock.unlock()
 
-                  guard !events.isEmpty else { return }
+                  let receivedBytes = byteCount
+                  let receivedEvents = events
                   DispatchQueue.main.async {
-                      for (key, note, velocity, on) in events {
+                      guard self.connectedSources.contains(source) else { return }
+                      self.inputPackets += packetCount
+                      self.inputBytes += receivedBytes
+                      for (key, note, velocity, on) in receivedEvents {
                           guard self.connectedSources.contains(UInt32(key >> 16)) else { continue }
                           self.inputChannels.insert(Int((key >> 8) & 0x0F) + 1)
                           if note == -1 {
@@ -326,9 +336,9 @@ workflows:
                       if let last = self.lastNote, !self.activeNotes.contains(last) {
                           self.lastNote = self.activeNotes.max()
                       }
-                      self.status = "MIDI input · \(self.activeNotes.count) held"
+                      if !receivedEvents.isEmpty { self.status = "MIDI input · \(self.activeNotes.count) held" }
                       let channels = self.inputChannels.sorted().map { String($0) }.joined(separator: ", ")
-                      self.inputDiagnostics = "Input: \(self.inputAttacks) attacks · \(self.inputReleases) releases · \(self.inputResets) resets · repeated \(self.inputRepeatedAttacks) · unmatched off \(self.inputUnmatchedReleases) · channels \(channels) · source \(self.name(source))"
+                      self.inputDiagnostics = "Input: \(self.inputPackets) packets · \(self.inputBytes) bytes · \(self.inputAttacks) attacks · \(self.inputReleases) releases · \(self.inputResets) resets · repeated \(self.inputRepeatedAttacks) · unmatched off \(self.inputUnmatchedReleases) · channels \(channels) · source \(self.name(source))"
                   }
               }
 
