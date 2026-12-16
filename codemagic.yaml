@@ -396,7 +396,7 @@ workflows:
                       try engine.start()
                   }
                   if loadedInstrument != instrument {
-                      let candidates = [
+                      let candidates = instrument == 0 ? [Bundle.main.url(forResource: "RecordedGrand", withExtension: "sf2")].compactMap { $0 }.filter { FileManager.default.isReadableFile(atPath: $0.path) } : [
                           Bundle.main.url(forResource: "PianoMentor", withExtension: "sf2"),
                           URL(fileURLWithPath: "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls"),
                           URL(fileURLWithPath: "/System/Library/Audio/UISounds/gs_instruments.dls")
@@ -1622,6 +1622,23 @@ workflows:
           assert bank[:4]==b'RIFF' and struct.unpack_from('<I',bank,4)[0]==len(bank)-8
           Path('PianoMentor/PianoMentor.sf2').write_bytes(bank)
           PY
+      - name: Bundle recorded Yamaha Disklavier Pro grand
+        script: |
+          set -e
+          curl --fail --location --retry 3 --max-time 300 'https://freepats.zenvoid.org/Piano/YDP-GrandPiano/YDP-GrandPiano-SF2-20160804.tar.bz2' -o /tmp/pianomentor-grand.tar.bz2
+          python3 - <<'PY'
+          import tarfile, pathlib, struct, hashlib
+          with tarfile.open('/tmp/pianomentor-grand.tar.bz2', 'r:bz2') as archive:
+              files = [m for m in archive.getmembers() if m.isfile() and m.name.lower().endswith('.sf2')]
+              assert len(files) == 1, 'Expected exactly one recorded SF2'
+              assert 90*1024*1024 < files[0].size < 150*1024*1024, 'Unexpected grand bank size'
+              data = archive.extractfile(files[0]).read()
+          assert data[:4] == b'RIFF' and data[8:12] == b'sfbk'
+          assert struct.unpack_from('<I', data, 4)[0] == len(data)-8
+          pathlib.Path('PianoMentor/RecordedGrand.sf2').write_bytes(data)
+          print('Recorded grand SHA256:', hashlib.sha256(data).hexdigest())
+          pathlib.Path('PianoMentor/RecordedGrand-Credits.txt').write_text('YDP Grand Piano (2016-08-04), FreePats / Roberto Gordo Saez; Yamaha Disklavier Pro recordings by Dr. Mikhail Krishtal and Zenph Studios for OLPC, donated to Dr. Richard Boulanger. CC BY 3.0 https://creativecommons.org/licenses/by/3.0/ . Source: https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html . Original SF2 redistributed unchanged.\\n')
+          PY
       - name: Generate Xcode project
         script: |
           set -e
@@ -1653,6 +1670,10 @@ workflows:
               bank_path = p.rsplit('/', 1)[0] + '/PianoMentor.sf2'
               assert bank_path in z.namelist(), 'Missing offline instrument bank'
               assert z.read(bank_path) == open('PianoMentor/PianoMentor.sf2', 'rb').read()
+              for asset in ['RecordedGrand.sf2', 'RecordedGrand-Credits.txt']:
+                  asset_path = p.rsplit('/', 1)[0] + '/' + asset
+                  assert asset_path in z.namelist(), 'Missing ' + asset
+                  assert z.read(asset_path) == open('PianoMentor/' + asset, 'rb').read()
               keys = ['UILaunchScreen', 'UILaunchScreens', 'UILaunchStoryboardName', 'UILaunchStoryboards']
               assert any(k in info for k in keys), 'Missing launch screen in packaged Info.plist'
               import os
