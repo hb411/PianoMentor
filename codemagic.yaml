@@ -443,7 +443,8 @@ workflows:
               }
 
               @Published var songTempo = 1.0
-              @Published var mechanicalChannelMode = false
+              @Published var mechanicalChannelMode = true
+              @Published var mechanicalMinimumHold = true
               @Published var mechanicalVelocityTest = false
               @Published var mechanicalDurationTest = false
               @Published private(set) var songDiagnostics = ""
@@ -559,7 +560,41 @@ workflows:
                   if !local { songDiagnostics += " · destination: " + name(dest) }
                   let velocityTest = !local && mechanicalVelocityTest
                   if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
-                  let timeline = events.map { ($0.0 / speed, $0.1, velocityTest && $0.3 & 0xF0 == 0x90 ? UInt8(75) : $0.2, $0.3) }
+                  var timeline = events.map { ($0.0 / speed, $0.1, velocityTest && $0.3 & 0xF0 == 0x90 ? UInt8(75) : $0.2, $0.3) }
+                  if !local && mechanicalMinimumHold {
+                      // Extend short mechanical gates without crossing the next attack of the same key.
+                      // This is a selectable hardware compatibility mode, not a change to local audio.
+                      var nextAttack: [UInt16: Double] = [:]
+                      var releaseLimit: [Int: Double] = [:]
+                      for i in timeline.indices.reversed() {
+                          let event = timeline[i]
+                          let key = UInt16(event.3 & 0x0F) << 8 | UInt16(event.1)
+                          if event.3 & 0xF0 == 0x90 { nextAttack[key] = event.0 }
+                          else if event.3 & 0xF0 == 0x80 { releaseLimit[i] = nextAttack[key] ?? .infinity }
+                      }
+                      var starts: [UInt16: [Double]] = [:]
+                      var extended = 0
+                      for i in timeline.indices {
+                          let event = timeline[i]
+                          let key = UInt16(event.3 & 0x0F) << 8 | UInt16(event.1)
+                          if event.3 & 0xF0 == 0x90 { starts[key, default: []].append(event.0) }
+                          else if event.3 & 0xF0 == 0x80, var queue = starts[key], !queue.isEmpty {
+                              let start = queue.removeFirst()
+                              starts[key] = queue
+                              let end = max(event.0, min(start + 0.100, releaseLimit[i] ?? .infinity))
+                              if end > event.0 {
+                                  timeline[i].0 = end
+                                  extended += 1
+                              }
+                          }
+                      }
+                      timeline = timeline.enumerated().sorted { lhs, rhs in
+                          if lhs.element.0 != rhs.element.0 { return lhs.element.0 < rhs.element.0 }
+                          let lp = eventPriority(lhs.element.3), rp = eventPriority(rhs.element.3)
+                          return lp == rp ? lhs.offset < rhs.offset : lp < rp
+                      }.map { $0.element }
+                      songDiagnostics += " · mechanical 100 ms gate: \(extended) extended releases"
+                  }
                   if !local && mechanicalDurationTest {
                       // Run imported pitches through the exact hardware-proven probe scheduler.
                       // This deliberately isolates channel, velocity, pedal and absolute-time scheduling.
@@ -886,6 +921,7 @@ workflows:
                           Text(midi.localAudio ? "Playback: internal piano" : "Playback: selected external MIDI device")
                               .font(.caption).foregroundStyle(.secondary)
                           Toggle("Acoustic piano routing (MIDI channel 1)", isOn: $midi.mechanicalChannelMode)
+                          Toggle("Mechanical minimum note hold (100 ms)", isOn: $midi.mechanicalMinimumHold)
                           Toggle("Mechanical diagnostic: serialized song attacks", isOn: $midi.mechanicalDurationTest)
                               .disabled(midi.isPlaying || midi.localAudio)
                           Toggle("Mechanical diagnostic: fixed velocity 75", isOn: $midi.mechanicalVelocityTest)
