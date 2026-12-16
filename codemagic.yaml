@@ -543,6 +543,8 @@ workflows:
                   }.map { $0.element }
                   let attacks = events.filter { $0.3 & 0xF0 == 0x90 }
                   let sourceChannels = Set(attacks.map { Int($0.3 & 0x0F) + 1 }).sorted()
+                  let expectedAttacks = attacks.count
+                  let distinctPitches = Set(attacks.map { $0.1 }).count
                   let velocities = attacks.map { Int($0.2) }
                   let flatten = !local && mechanicalChannelMode
                   songDiagnostics = "Source channels: " + sourceChannels.map { String($0) }.joined(separator: ", ") + " · velocity: " + String(velocities.min() ?? 0) + "–" + String(velocities.max() ?? 0) + (flatten ? " · output channel 1" : " · original channels")
@@ -553,6 +555,7 @@ workflows:
                   }
                   let speed = min(2.0, max(0.25, songTempo))
                   songDiagnostics += String(format: " · duration %.0f–%.0f ms", shortestDuration * 1000 / speed, longestDuration * 1000 / speed)
+                  songDiagnostics += " · imported \(expectedAttacks) attacks / \(distinctPitches) distinct pitches"
                   if !local { songDiagnostics += " · destination: " + name(dest) }
                   let velocityTest = !local && mechanicalVelocityTest
                   if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
@@ -561,8 +564,9 @@ workflows:
                       // Run imported pitches through the exact hardware-proven probe scheduler.
                       // This deliberately isolates channel, velocity, pedal and absolute-time scheduling.
                       let probeSteps = timeline.filter { $0.3 & 0xF0 == 0x90 }.map { [$0.1] }
+                      let importSummary = songDiagnostics
                       playSequence(probeSteps, duration: 0.7, forceExternal: true, gap: 0.4)
-                      songDiagnostics += " · imported pitches via probe scheduler · channel 1 / velocity 75"
+                      songDiagnostics = importSummary + " · " + songDiagnostics + " · imported pitches via probe scheduler"
                       return
                   }
                   var onsetTimes: [Double] = []
@@ -599,6 +603,7 @@ workflows:
                           origin += elapsed - timeline[i].0
                           elapsed = timeline[i].0
                       }
+                      guard i < timeline.count else { return }
                       let cutoff = local ? elapsed + 0.002 : min(elapsed, timeline[i].0)
                       while i < timeline.count && timeline[i].0 <= cutoff {
                           let (_, note, velocity, statusByte) = timeline[i]
@@ -642,6 +647,10 @@ workflows:
                           self.lastPlaybackNotes = visualNotes
                           self.scorePosition = visualCursor
                           if finished { self.stopPlayback() }
+                      }
+                      if !local {
+                          self.songDiagnostics = self.songDiagnostics.components(separatedBy: " · dispatched ").first ?? self.songDiagnostics
+                          self.songDiagnostics += " · dispatched \(i)/\(timeline.count) events; accepted \(self.outputAttacks)/\(expectedAttacks) attacks"
                       }
                       if finished { return }
                       let next = i
