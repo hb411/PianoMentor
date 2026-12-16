@@ -234,18 +234,21 @@ workflows:
                       inputParserLock.unlock()
                   }
                   var s: [String] = []
+                  var connectionResults: [String] = []
                   for i in 0..<MIDIGetNumberOfSources() {
                       let endpoint = MIDIGetSource(i)
                       s.append(name(endpoint))
-                      if !connectedSources.contains(endpoint),
-                         MIDIPortConnectSource(inputPort, endpoint, UnsafeMutableRawPointer(bitPattern: UInt(endpoint))) == noErr {
-                          connectedSources.insert(endpoint)
-                      }
+                      if !connectedSources.contains(endpoint) {
+                          let result = MIDIPortConnectSource(inputPort, endpoint, UnsafeMutableRawPointer(bitPattern: UInt(endpoint)))
+                          if result == noErr { connectedSources.insert(endpoint) }
+                          connectionResults.append("\(name(endpoint)): \(result)")
+                      } else { connectionResults.append("\(name(endpoint)): connected") }
                   }
                   var d: [String] = []
                   for i in 0..<MIDIGetNumberOfDestinations() { d.append(name(MIDIGetDestination(i))) }
                   DispatchQueue.main.async {
                       self.sources = s; self.destinations = d
+                      if self.inputPackets == 0 { self.inputDiagnostics = "No incoming packets yet · " + connectionResults.joined(separator: " · ") }
                       self.held = self.held.filter { currentSources.contains(UInt32($0.key >> 16)) }
                       self.activeNotes = Set(self.held.values)
                       if let last = self.lastNote, !self.activeNotes.contains(last) { self.lastNote = self.activeNotes.max() }
@@ -578,15 +581,22 @@ workflows:
                   playbackUsesLocal = local
                   if !local { playbackDestination = dest }
                   let generation = playbackGeneration
-                  let origin = ProcessInfo.processInfo.systemUptime
+                  var origin = ProcessInfo.processInfo.systemUptime
                   let displayDelay = local ? 0 : max(0, self.visualDelay)
                   var counts: [UInt16: Int] = [:]
                   isPlaying = true
                   func advance(_ index: Int) {
                       guard generation == self.playbackGeneration else { return }
                       var i = index
-                      let elapsed = ProcessInfo.processInfo.systemUptime - origin
-                      while i < timeline.count && timeline[i].0 <= elapsed + 0.002 {
+                      var elapsed = ProcessInfo.processInfo.systemUptime - origin
+                      // Do not collapse overdue external attacks and releases into a single burst.
+                      // Stretch the external timeline after a main-queue stall; keep local timing unchanged.
+                      if !local && i < timeline.count && elapsed > timeline[i].0 + 0.010 {
+                          origin += elapsed - timeline[i].0
+                          elapsed = timeline[i].0
+                      }
+                      let cutoff = local ? elapsed + 0.002 : min(elapsed, timeline[i].0)
+                      while i < timeline.count && timeline[i].0 <= cutoff {
                           let (_, note, velocity, statusByte) = timeline[i]
                           let channel = statusByte & 0x0F
                           let command = statusByte & 0xF0
@@ -614,7 +624,7 @@ workflows:
                           }
                           i += 1
                       }
-                      while cursor + 1 < onsetTimes.count && onsetTimes[cursor + 1] <= elapsed + 0.002 { cursor += 1 }
+                      while cursor + 1 < onsetTimes.count && onsetTimes[cursor + 1] <= cutoff { cursor += 1 }
                       let visualCursor = cursor
                       let visualNotes = Set(self.sounding.map(Int.init))
                       let finished = i == timeline.count
