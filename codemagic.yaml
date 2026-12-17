@@ -624,22 +624,19 @@ workflows:
                   playbackUsesLocal = local
                   if !local { playbackDestination = dest }
                   let generation = playbackGeneration
-                  var origin = ProcessInfo.processInfo.systemUptime
+                  let origin = ProcessInfo.processInfo.systemUptime
                   let displayDelay = local ? 0 : max(0, self.visualDelay)
                   var counts: [UInt16: Int] = [:]
                   isPlaying = true
                   func advance(_ index: Int) {
                       guard generation == self.playbackGeneration else { return }
                       var i = index
-                      var elapsed = ProcessInfo.processInfo.systemUptime - origin
-                      // Do not collapse overdue external attacks and releases into a single burst.
-                      // Stretch the external timeline after a main-queue stall; keep local timing unchanged.
-                      if !local && i < timeline.count && elapsed > timeline[i].0 + 0.010 {
-                          origin += elapsed - timeline[i].0
-                          elapsed = timeline[i].0
-                      }
                       guard i < timeline.count else { return }
-                      let cutoff = local ? elapsed + 0.002 : min(elapsed, timeline[i].0)
+                      let elapsed = ProcessInfo.processInfo.systemUptime - origin
+                      // External playback follows the successful probe's relative scheduling:
+                      // one timestamp group per callback, never merge overdue groups or retry
+                      // an early callback without advancing. Preserve simultaneous chords.
+                      let cutoff = local ? elapsed + 0.002 : timeline[i].0
                       while i < timeline.count && timeline[i].0 <= cutoff {
                           let (_, note, velocity, statusByte) = timeline[i]
                           let channel = statusByte & 0x0F
@@ -689,9 +686,13 @@ workflows:
                       }
                       if finished { return }
                       let next = i
-                      DispatchQueue.main.asyncAfter(deadline: .now() + max(0, timeline[next].0 - (ProcessInfo.processInfo.systemUptime - origin))) { advance(next) }
+                      let wait = local
+                          ? max(0, timeline[next].0 - (ProcessInfo.processInfo.systemUptime - origin))
+                          : max(0, timeline[next].0 - cutoff)
+                      DispatchQueue.main.asyncAfter(deadline: .now() + wait) { advance(next) }
                   }
-                  advance(0)
+                  if local { advance(0) }
+                  else { DispatchQueue.main.asyncAfter(deadline: .now() + max(0, timeline[0].0)) { advance(0) } }
               }
               private var songChannels: Set<UInt8> = []
               private var songSounding: Set<UInt16> = []
