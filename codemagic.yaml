@@ -698,12 +698,17 @@ workflows:
               @Published var mechanicalChannelMode = true
               @Published var mechanicalMinimumHold = true
               @Published var mechanicalHoldSeconds = 0.35
+              // A long bass note often ends precisely when the same key must strike again.
+              // Give the Disklavier mechanism time to release before the next unshifted attack.
+              @Published var mechanicalReleaseSeconds = 0.18
+              @Published var mechanicalAttackFloor = 0.0
               @Published var mechanicalSustain = true
               @Published var assistedSustain = false
               @Published private(set) var pedalDown = false
               @Published private(set) var scorePlayheadBeat = 0.0
               @Published private(set) var scoreBeats: [Double] = []
               @Published private(set) var scoreMeasures: [Double] = []
+              @Published private(set) var scoreGuides: [Double] = []
               @Published private(set) var scoreHands: [[Int]] = []
               @Published private(set) var scoreMeter = "4/4"
               @Published var mechanicalVelocityTest = false
@@ -764,7 +769,7 @@ workflows:
                   scoreDurations = []
                   scorePosition = -1
                   scorePlayheadBeat = 0
-                  scoreBeats = []; scoreMeasures = []; scoreHands = []
+                  scoreBeats = []; scoreMeasures = []; scoreGuides = []; scoreHands = []
                   let local = localAudio
                   let dest = selectedDestination ?? MIDIGetDestination(0)
                   if !prepareOnly {
@@ -803,6 +808,7 @@ workflows:
                   let meters = song.meters
                   scoreMeter = meters.first.map { "\($0.numerator)/\($0.denominator)" } ?? "4/4"
                   scoreMeasures = ScoreTiming.measureStarts(meters: meters, through: lastBeat)
+                  scoreGuides = ScoreTiming.halfMeasureGuides(measures: scoreMeasures, meters: meters, through: lastBeat)
                   let originalPedals = pedalEvents.count
                   if mechanicalSustain && assistedSustain && pedalEvents.isEmpty {
                       let pedalBoundaries = scoreMeasures.map { song.seconds(at: $0) }
@@ -866,6 +872,9 @@ workflows:
                   songDiagnostics += " · \(song.trackCount) melodic tracks · \(max(0, song.anchors.count - 2)) tempo change points · original CC64 events: \(originalPedals)"
                   if originalPedals == 0 && !pedalEvents.isEmpty { songDiagnostics += " · assisted pedal: \(pedalEvents.count) events" }
                   let velocityTest = !local && mechanicalVelocityTest
+                  let recoveryGap = mechanicalMinimumHold ? mechanicalReleaseSeconds : 0
+                  let attackFloor = !local && mechanicalChannelMode && !velocityTest ? UInt8(mechanicalAttackFloor) : 0
+                  if attackFloor > 0 { songDiagnostics += " · acoustic velocity floor \(attackFloor)" }
                   if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
                   let seekIndex = fromBeat.flatMap { beat in
                       notationTimes.indices.min(by: { abs((notationBeats[notationTimes[$0]] ?? 0) - beat) < abs((notationBeats[notationTimes[$1]] ?? 0) - beat) })
@@ -891,9 +900,12 @@ workflows:
                   if flatten {
                       let plan = MechanicalPlanner.build(notes: remainingNotes, pedals: pedalEvents, speed: speed,
                           minimumHold: mechanicalMinimumHold ? mechanicalHoldSeconds : 0,
-                          releaseGap: mechanicalMinimumHold ? 0.045 : 0,
+                          releaseGap: recoveryGap,
                           fixedVelocity: velocityTest, includePedal: mechanicalSustain)
-                      timeline = plan.events
+                      timeline = plan.events.map { event in
+                          event.3 == 0x90 ? (event.0, event.1, max(event.2, attackFloor), event.3) : event
+                      }
+                      if mechanicalMinimumHold { songDiagnostics += " · key recovery \(Int(recoveryGap * 1000)) ms" }
                       expectedAttacks = timeline.filter { $0.3 == 0x90 }.count
                       songDiagnostics += " · acoustic gates: \(expectedAttacks) attacks · \(plan.extended) extended, \(plan.shortened) shortened, \(plan.coalesced) merged, \(plan.constrained) fast repeats"
                   } else if !mechanicalSustain {
@@ -946,7 +958,7 @@ workflows:
                   var counts: [UInt16: Int] = [:]
                   var pedalValues: [UInt8: UInt8] = [:]
                   isPlaying = true
-                  let physicalLimits = flatten && mechanicalMinimumHold ? ScoreTiming.physicalLimits(events: timeline, hold: mechanicalHoldSeconds, gap: 0.045) : [:]
+                  let physicalLimits = flatten && mechanicalMinimumHold ? ScoreTiming.physicalLimits(events: timeline, hold: mechanicalHoldSeconds, gap: recoveryGap) : [:]
                   var realAttacks: [UInt8: Double] = [:], realReleases: [UInt8: Double] = [:]
                   // Keep Build 47's prepared acoustic event order, but let hold and
                   // recovery durations follow faster playback rather than delaying every onset.
@@ -1576,8 +1588,24 @@ workflows:
                                   Text("Minimum hold: \(Int(midi.mechanicalHoldSeconds * 1000)) ms")
                                   Slider(value: $midi.mechanicalHoldSeconds, in: 0.10...0.70, step: 0.05)
                               }.disabled(midi.isPlaying)
-                              Text("Mechanical recovery may lengthen or shorten key holds. Turn it off to preserve the MIDI note durations; slow the tempo if physical repetition is constrained.")
+                              HStack {
+                                  Text("Key release: \(Int(midi.mechanicalReleaseSeconds * 1000)) ms")
+                                  Slider(value: $midi.mechanicalReleaseSeconds, in: 0.045...0.30, step: 0.005)
+                              }.disabled(midi.isPlaying)
+                              Text("Recovery releases a repeated key before the next attack without shifting its onset. Turn it off to preserve the MIDI note durations; slow the tempo if repetition is constrained.")
                                   .font(.caption).foregroundStyle(.secondary)
+                          }
+                          if midi.mechanicalChannelMode && !midi.localAudio {
+                              VStack(alignment: .leading) {
+                                  HStack {
+                                      Text("Minimum attack")
+                                      Spacer()
+                                      Text(midi.mechanicalAttackFloor == 0 ? "Original" : "\(Int(midi.mechanicalAttackFloor))").monospacedDigit()
+                                  }
+                                  Slider(value: $midi.mechanicalAttackFloor, in: 0...110, step: 5)
+                                  Text("Only raise if keys move without sounding; 0 preserves original dynamics.")
+                                      .font(.caption).foregroundStyle(.secondary)
+                              }.disabled(midi.isPlaying)
                           }
                           Toggle("Transmit original sustain pedal", isOn: $midi.mechanicalSustain)
                               .disabled(midi.isPlaying)
@@ -1625,13 +1653,51 @@ workflows:
                   }
                   .listStyle(.insetGrouped)
               }
+              private func songTransport(compact: Bool) -> some View {
+                  HStack(spacing: compact ? 6 : 12) {
+                      Button { if let selectedSong { midi.resumeSong(selectedSong) } } label: { Label("Play", systemImage: "play.fill") }
+                          .disabled(midi.isPlaying || selectedSong == nil || midi.scoreGroups.isEmpty)
+                      Button { midi.pauseSong() } label: { Label("Stop", systemImage: "stop.fill") }
+                          .disabled(!midi.isPlaying)
+                      Text("Tempo")
+                      Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
+                          .accessibilityLabel("Playback tempo")
+                      Text("\(Int(midi.songTempo * 100))%").monospacedDigit()
+                      if !compact { Text(midi.pedalDown ? "Pedal down" : "Pedal up").foregroundStyle(midi.pedalDown ? Color.blue : Color.secondary) }
+                  }.buttonStyle(.bordered).font(compact ? .caption : .body)
+              }
               private var songPreview: some View {
                   GeometryReader { geo in
-                      VStack(spacing: 8) {
+                      let compact = geo.size.width < 600
+                      let keyHeight = max(64, min(164, geo.size.height * 0.23))
+                      VStack(spacing: compact ? 6 : 8) {
                           if let song = selectedSong {
-                              Text(song.deletingPathExtension().lastPathComponent)
-                                  .font(.title2.bold()).lineLimit(2).minimumScaleFactor(0.6)
-                                  .multilineTextAlignment(.center)
+                              HStack {
+                                  if showScorePlayer {
+                                      Button {
+                                          showScorePlayer = false
+                                          sidebarVisible = true
+                                      } label: { Label("Library", systemImage: "chevron.left") }
+                                  }
+                                  Spacer(minLength: 0)
+                                  Text(song.deletingPathExtension().lastPathComponent)
+                                      .font(compact ? .subheadline.weight(.semibold) : .title2.weight(.semibold))
+                                      .lineLimit(1).minimumScaleFactor(0.6)
+                                  Spacer(minLength: 0)
+                                  if showScorePlayer {
+                                      Button { midi.stopAllNotes() } label: { Image(systemName: "stop.circle").accessibilityLabel("Stop all notes") }
+                                  }
+                              }
+                              songTransport(compact: compact)
+                              HStack(spacing: 6) {
+                                  Spacer(minLength: 0)
+                                  Text(chordName(midi.playbackNotes) ?? "—")
+                                      .font(compact ? .headline : .title2.bold()).foregroundStyle(.blue)
+                                  Text(midi.playbackNotes.sorted().map { noteName($0) }.joined(separator: " – "))
+                                      .font(compact ? .headline : .title2).lineLimit(1).minimumScaleFactor(0.4)
+                                  Spacer(minLength: 0)
+                                  if compact { Text(midi.pedalDown ? "Pedal ↓" : "Pedal ↑").font(.caption) }
+                              }
                               if midi.scoreGroups.isEmpty {
                                   Spacer()
                                   Text("Score unavailable").font(.headline)
@@ -1639,78 +1705,29 @@ workflows:
                                   Spacer()
                               } else {
                                   SongCursorStaff(groups: midi.scoreGroups, durations: midi.scoreDurations, position: midi.scorePosition,
-                                      beats: midi.scoreBeats, hands: midi.scoreHands, measures: midi.scoreMeasures,
+                                      beats: midi.scoreBeats, hands: midi.scoreHands, measures: midi.scoreMeasures, guides: midi.scoreGuides,
                                       playhead: midi.scorePlayheadBeat, activeNotes: midi.playbackNotes, meter: midi.scoreMeter,
-                                      onScrubStart: {}, onScrub: { _ in }, onScrubEnd: {})
+                                      onScrubStart: { midi.beginScoreScrub() },
+                                      onScrub: { midi.previewScoreSeek($0) },
+                                      onScrubEnd: { midi.endScoreScrub(song) })
                                       .id(midi.songDisplayID)
-                                      .allowsHitTesting(false)
                                       .frame(maxWidth: .infinity, maxHeight: .infinity)
                                   ScoreZoomBar()
                                   KeyboardRangeBar()
                                   KeyboardView(activeNotes: midi.playbackNotes, allowRangePinch: true)
-                                      .frame(height: max(64, min(140, geo.size.height * 0.23)))
+                                      .frame(height: keyHeight)
                               }
-                              Button { openSong(song) } label: { Label("Open full-screen player", systemImage: "arrow.up.left.and.arrow.down.right") }
-                                  .buttonStyle(.borderedProminent)
+                              if !showScorePlayer {
+                                  Button { openSong(song) } label: { Label("Open full-screen player", systemImage: "arrow.up.left.and.arrow.down.right") }
+                                      .buttonStyle(.borderedProminent)
+                              }
                           } else {
                               Spacer()
                               Image(systemName: "music.note.list").font(.largeTitle).foregroundStyle(.secondary)
                               Text("Choose a MIDI song").font(.headline)
                               Spacer()
                           }
-                      }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(12)
-                  }
-              }
-              private var scorePlayerView: some View {
-                  GeometryReader { geo in
-                      let compact = geo.size.width < 600
-                      let keyHeight = max(72, min(164, geo.size.height * 0.23))
-                      VStack(spacing: compact ? 6 : 10) {
-                          HStack {
-                              Button {
-                                  if midi.isPlaying { midi.pauseSong() }
-                                  showScorePlayer = false
-                                  sidebarVisible = true
-                              } label: { Label("Library", systemImage: "chevron.left") }
-                              Spacer()
-                              Text(selectedSong?.deletingPathExtension().lastPathComponent ?? "Score player")
-                                  .font(compact ? .subheadline.weight(.semibold) : .title2.weight(.semibold))
-                                  .lineLimit(1).minimumScaleFactor(0.6)
-                              Spacer()
-                              Button { midi.stopAllNotes() } label: { Image(systemName: "stop.circle").accessibilityLabel("Stop all notes") }
-                          }
-                          HStack(spacing: 12) {
-                              Button { if let selectedSong { midi.resumeSong(selectedSong) } } label: { Label("Play", systemImage: "play.fill") }
-                                  .disabled(midi.isPlaying || selectedSong == nil)
-                              Button { midi.pauseSong() } label: { Label("Stop", systemImage: "stop.fill") }
-                                  .disabled(!midi.isPlaying)
-                              Text("Tempo")
-                              Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
-                              Text("\(Int(midi.songTempo * 100))%").monospacedDigit().frame(minWidth: 42)
-                              if !compact { Text(midi.pedalDown ? "Pedal down" : "Pedal up").foregroundStyle(midi.pedalDown ? Color.blue : Color.secondary) }
-                          }.buttonStyle(.bordered).font(compact ? .caption : .body)
-                          HStack {
-                              Text(chordName(midi.playbackNotes) ?? "—")
-                                  .font(compact ? .headline : .title2.bold())
-                                  .foregroundStyle(.blue)
-                              Text(midi.playbackNotes.sorted().map { noteName($0) }.joined(separator: " – "))
-                                  .font(compact ? .headline : .title2).lineLimit(1).minimumScaleFactor(0.4)
-                              Spacer(minLength: 0)
-                              if compact { Text(midi.pedalDown ? "Pedal ↓" : "Pedal ↑").font(.caption) }
-                          }
-                          SongCursorStaff(groups: midi.scoreGroups, durations: midi.scoreDurations, position: midi.scorePosition,
-                              beats: midi.scoreBeats, hands: midi.scoreHands, measures: midi.scoreMeasures,
-                              playhead: midi.scorePlayheadBeat, activeNotes: midi.playbackNotes, meter: midi.scoreMeter,
-                              onScrubStart: { midi.beginScoreScrub() },
-                              onScrub: { midi.previewScoreSeek($0) },
-                              onScrubEnd: { if let selectedSong { midi.endScoreScrub(selectedSong) } })
-                              .id(midi.songDisplayID)
-                              .frame(maxWidth: .infinity, maxHeight: .infinity)
-                          ScoreZoomBar()
-                          KeyboardRangeBar()
-                          KeyboardView(activeNotes: midi.playbackNotes, allowRangePinch: true)
-                              .frame(height: keyHeight)
-                      }.padding(compact ? 8 : 16)
+                      }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(compact ? 8 : 12)
                   }
               }
               @State private var root = 0
@@ -2012,7 +2029,7 @@ workflows:
                   case .freePlay, .settings: freePlayPanel
                   case .chords: chordPreview
                   case .midi:
-                      if showScorePlayer { scorePlayerView } else { songPreview }
+                      songPreview
                   }
               }
               var body: some View {
@@ -2296,6 +2313,7 @@ workflows:
               let beats: [Double]
               let hands: [[Int]]
               let measures: [Double]
+              let guides: [Double]
               let playhead: Double
               let activeNotes: Set<Int>
               let meter: String
@@ -2377,6 +2395,14 @@ workflows:
                           var line = Path(); line.move(to: CGPoint(x: bx, y: y(38))); line.addLine(to: CGPoint(x: bx, y: y(18)))
                           sheet.stroke(line, with: .color(Color.primary.opacity(0.9)), lineWidth: 1.6)
                           sheet.draw(Text("\(index+1)").font(.system(size: max(9, spacing*1.1))).foregroundColor(.secondary), at: CGPoint(x: bx+spacing, y: y(38)-spacing*1.2))
+                      }
+                      // Restore the visual division between the two half-bar patterns.
+                      // In 4/4 this is beat 3; it is a reading guide, not another numbered measure.
+                      for beat in guides {
+                          let bx = x(beat)-spacing*1.4
+                          guard bx >= margin-2 && bx <= size.width+2 else { continue }
+                          var line = Path(); line.move(to: CGPoint(x: bx, y: y(38))); line.addLine(to: CGPoint(x: bx, y: y(18)))
+                          sheet.stroke(line, with: .color(Color.primary.opacity(0.55)), lineWidth: 1.0)
                       }
                       // Highlight only the latest onset of each actually held key, not every
                       // earlier occurrence of the same pitch or a note sustained by the pedal.
@@ -2785,6 +2811,20 @@ workflows:
                   near(single.notes.first!.span.end, 0.5)
                   let bach = try ImportedMIDI.read(URL(fileURLWithPath: "PianoMentor/Bach - Prelude in C BWV 846.mid"))
                   precondition(bach.notes.count == 549 && Set(bach.notes.map { $0.span.pitch }).count == 32)
+                  let bachBars = ScoreTiming.measureStarts(meters: bach.meters, through: bach.lastBeat)
+                  let bachGuides = ScoreTiming.halfMeasureGuides(measures: bachBars, meters: bach.meters, through: bach.lastBeat)
+                  precondition(Array(bachGuides.prefix(4)) == [2,6,10,14])
+                  for speed in [0.5, 1.0, 1.5, 2.0] {
+                      let physical = MechanicalPlanner.build(notes: bach.notes.map { $0.span }, pedals: bach.pedals, speed: speed,
+                          minimumHold: 0.35, releaseGap: 0.18, fixedVelocity: false, includePedal: true)
+                      let attacks = physical.events.filter { $0.3 == 0x90 }
+                      precondition(attacks.count == 549)
+                      let firstBass = physical.events.filter { $0.1 == 60 && ($0.3 == 0x90 || $0.3 == 0x80) }
+                      near(firstBass[0].0, 0)
+                      near(firstBass[1].0, 2/speed - 0.18)
+                      near(firstBass[2].0, 2/speed)
+                      precondition(firstBass[0].2 == 90 && firstBass[2].2 == 90)
+                  }
                   let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                   defer { try? FileManager.default.removeItem(at: scratch) }
                   let one = scratch.appendingPathComponent("source1", isDirectory: true)
