@@ -439,7 +439,9 @@ workflows:
               private var touchNotes: Set<UInt8> = []
               private var touchDestination: MIDIEndpointRef?
               private var touchUsesLocal = false
-              func touchOn(_ note: UInt8) {
+              @Published private(set) var touchDispatchDiagnostics = "Play an external touch key to measure app-side latency."
+              private var touchDiagnosticTime = -Double.infinity
+              func touchOn(_ note: UInt8, timestamp: TimeInterval) {
                   guard !touchNotes.contains(note) else { return }
                   if isPlaying { stopPlayback() }
                   if touchNotes.isEmpty { touchUsesLocal = localAudio }
@@ -453,7 +455,15 @@ workflows:
                       let dest = touchDestination ?? selectedDestination ?? MIDIGetDestination(0)
                       guard destinationIDs.contains(dest) else { status = "MIDI destination unavailable"; return }
                       touchDestination = dest
+                      let beforeSend = ProcessInfo.processInfo.systemUptime
                       send(status: 0x90, note: note, velocity: 85, to: dest)
+                      let afterSend = ProcessInfo.processInfo.systemUptime
+                      if afterSend - touchDiagnosticTime >= 0.3 {
+                          touchDiagnosticTime = afterSend
+                          let eventDelay = max(0, beforeSend - timestamp)
+                          let sendDuration = max(0, afterSend - beforeSend)
+                          touchDispatchDiagnostics = String(format: "Touch to MIDI call: %.1f ms · MIDI call: %.1f ms", eventDelay * 1000, sendDuration * 1000)
+                      }
                   }
                   touchNotes.insert(note)
                   heldTouchNotes = Set(touchNotes.map(Int.init))
@@ -1520,7 +1530,7 @@ workflows:
                               .buttonStyle(.bordered).font(.caption)
                           KeyboardRangeBar()
                       }
-                      KeyboardView(activeNotes: shownNotes, onDown: { midi.touchOn(UInt8($0)) }, onUp: { midi.touchOff(UInt8($0)) })
+                      KeyboardView(activeNotes: shownNotes, onDown: { note, timestamp in midi.touchOn(UInt8(note), timestamp: timestamp) }, onUp: { midi.touchOff(UInt8($0)) })
                           .frame(height: max(60, min(190, geo.size.height * (compact ? 0.20 : 0.23)))).padding(.horizontal)
                       // Touches on the keyboard no longer compete with a scroll gesture.
                       ScrollView {
@@ -1589,6 +1599,15 @@ workflows:
                       NavigationStack {
                           Form {
                               Toggle("Legacy MIDI packet transport (diagnostic)", isOn: Binding(get: { midi.mechanicalLegacyPackets }, set: { midi.stopPlayback(); midi.mechanicalLegacyPackets = $0 }))
+                              Section("Disklavier live response") {
+                                  Text(midi.touchDispatchDiagnostics).font(.caption.monospacedDigit())
+                                  Text("Measures app-side MIDI dispatch, not physical key or sound latency. For live playing, check Yamaha ENSPIRE → Settings → Connection → MIDI I/O → MIDI IN Delay = OFF.")
+                                      .font(.caption).foregroundStyle(.secondary)
+                                  HStack {
+                                      Text("Score visual delay: \(Int(midi.visualDelay * 1000)) ms")
+                                      Slider(value: $midi.visualDelay, in: 0...0.8, step: 0.025)
+                                  }
+                              }
                               Toggle("Internal audio (experimental)", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
                               if midi.localAudio {
                                   Picker("Instrument", selection: Binding(get: { midi.instrument }, set: { midi.selectInstrument($0) })) {
@@ -1691,7 +1710,7 @@ workflows:
           struct PianoTouchSurface: UIViewRepresentable {
               let whites: [Int]
               let blackNotes: [Int]
-              let down: (Int) -> Void
+              let down: (Int, TimeInterval) -> Void
               let up: (Int) -> Void
               func makeUIView(context: Context) -> Surface {
                   let v = Surface()
@@ -1709,7 +1728,7 @@ workflows:
               final class Surface: UIView {
                   var whites: [Int] = []
                   var blackNotes: [Int] = []
-                  var down: ((Int) -> Void)?
+                  var down: ((Int, TimeInterval) -> Void)?
                   var up: ((Int) -> Void)?
                   var held: [ObjectIdentifier: Int] = [:]
                   override func didMoveToWindow() {
@@ -1747,7 +1766,7 @@ workflows:
                       if let n {
                           let already = held.values.contains(n)
                           held[id] = n
-                          if !already { down?(n) }
+                          if !already { down?(n, t.timestamp) }
                       }
                   }
                   func releaseAll() {
@@ -1803,8 +1822,14 @@ workflows:
               @State private var dragScroll: CGFloat?
               @AppStorage("scoreZoom") private var zoom = 1.0
               private var zoomScale: CGFloat { CGFloat(min(1.25, max(0.50, zoom))) }
+              private let scoreMargin: CGFloat = 66
+              private let firstNoteInset: CGFloat = 18
               private func beatWidthForScore(_ available: CGFloat) -> CGFloat {
                   max(34, min(148, available / 8)) * zoomScale
+              }
+              private func centeredScroll(beat: Double, width: CGFloat, beatWidth: CGFloat) -> CGFloat {
+                  // Start at the left, then pin the playhead at the exact screen midpoint.
+                  max(0, scoreMargin + firstNoteInset + CGFloat(max(0, beat)) * beatWidth - width / 2)
               }
               private func degree(_ note: Int) -> Int {
                   (note / 12 - 1) * 7 + [0,0,1,1,2,3,3,4,4,5,5,6][note % 12]
@@ -1829,14 +1854,14 @@ workflows:
                   GeometryReader { geo in
                   Canvas { context, size in
                       guard size.width > 70, size.height > 55 else { return }
-                      let margin: CGFloat = 66
+                      let margin = scoreMargin
                       let available = size.width - margin
                       // At normal zoom display approximately two measures on an iPad.
                       // Score moves right-to-left after the cursor reaches the reading anchor.
                       let beatWidth = beatWidthForScore(available)
                       let cursor = max(0, playhead)
-                      let scroll = dragScroll ?? max(0, CGFloat(cursor) * beatWidth - available * 0.60)
-                      func x(_ beat: Double) -> CGFloat { margin + 18 + CGFloat(beat) * beatWidth - scroll }
+                      let scroll = dragScroll ?? centeredScroll(beat: cursor, width: size.width, beatWidth: beatWidth)
+                      func x(_ beat: Double) -> CGFloat { margin + firstNoteInset + CGFloat(beat) * beatWidth - scroll }
                       let leftBeat = max(0, Double((scroll-30) / beatWidth))
                       let rightBeat = Double((scroll + available + 30) / beatWidth)
                       let visible = beats.indices.filter { beats[$0] >= leftBeat - 1 && beats[$0] <= rightBeat + 1 && groups.indices.contains($0) }
@@ -1943,13 +1968,15 @@ workflows:
                   .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
                       .onChanged { value in
                           guard !beats.isEmpty, geo.size.width > 70 else { return }
-                          let available = geo.size.width - 66
+                          let available = geo.size.width - scoreMargin
                           let beatWidth = beatWidthForScore(available)
                           if dragScroll == nil {
-                              dragScroll = max(0, CGFloat(playhead) * beatWidth - available * 0.60)
+                              // Freeze the same centered transform while dragging so
+                              // the touched notes remain under the user's finger.
+                              dragScroll = centeredScroll(beat: playhead, width: geo.size.width, beatWidth: beatWidth)
                               onScrubStart()
                           }
-                          let beat = Double((value.location.x - 84 + (dragScroll ?? 0)) / beatWidth)
+                          let beat = Double((value.location.x - scoreMargin - firstNoteInset + (dragScroll ?? 0)) / beatWidth)
                           onScrub(max(0, beat))
                       }
                       .onEnded { _ in
@@ -2138,7 +2165,7 @@ workflows:
 
           struct KeyboardView: View {
               let activeNotes: Set<Int>
-              var onDown: ((Int) -> Void)? = nil
+              var onDown: ((Int, TimeInterval) -> Void)? = nil
               var onUp: ((Int) -> Void)? = nil
               var allowRangePinch = false
               @AppStorage("keyHighlight") private var keyHighlight = 0
