@@ -315,6 +315,7 @@ workflows:
                   inputRepeatedAttacks = 0; inputUnmatchedReleases = 0
                   inputChannels.removeAll()
                   receivedBySource.removeAll()
+                  attacksBySource.removeAll(); musicalBytesBySource.removeAll()
                   inputLastPublish = 0
                   sourceActivity = ""
                   inputDiagnostics = "No note messages received"
@@ -326,6 +327,8 @@ workflows:
               @Published private(set) var selectedSource: MIDIEndpointRef?
               @Published private(set) var sourceActivity = ""
               private var receivedBySource: [UInt32: Int] = [:]
+              private var attacksBySource: [UInt32: Int] = [:]
+              private var musicalBytesBySource: [UInt32: Int] = [:]
               private var inputLastPublish = 0.0
               @Published private(set) var isRecordingInput = false
               @Published private(set) var recordingStatus = ""
@@ -350,7 +353,7 @@ workflows:
                   guard isRecordingInput else { return }
                   isRecordingInput = false
                   guard recordingEvents.contains(where: { $0.status & 0xF0 == 0x90 && $0.data2 > 0 }) else {
-                      recordingStatus = "No note attacks received; check the ENSPIRE MIDI output setting."
+                      recordingStatus = "No note attacks captured. Compare per-source packet and attack counters; check selected source and Yamaha MIDI OUT."
                       recordingEvents.removeAll()
                       return
                   }
@@ -521,6 +524,7 @@ workflows:
                   inputParserStates[source] = state
                   inputParserLock.unlock()
 
+                  let receivedMusicalByteCount = bytes.count
                   let receivedBytes = byteCount
                   let receivedSensing = sensingCount
                   let musicalPreview = nonRealtimePreview.map { String(format: "%02X", Int($0)) }.joined(separator: " ")
@@ -533,6 +537,8 @@ workflows:
                       self.inputActiveSensing += receivedSensing
                       if !musicalPreview.isEmpty { self.inputLastMusicalRaw = musicalPreview }
                       self.receivedBySource[source, default: 0] += packetCount
+                      self.musicalBytesBySource[source, default: 0] += receivedMusicalByteCount
+                      self.attacksBySource[source, default: 0] += receivedEvents.filter { $0.1 >= 0 && $0.3 }.count
                       let selected = self.selectedSource == nil || self.selectedSource == source
                       for (key, note, velocity, on) in receivedEvents {
                           guard self.connectedSources.contains(UInt32(key >> 16)) else { continue }
@@ -572,7 +578,7 @@ workflows:
                       if receivedAt - self.inputLastPublish >= 0.25 {
                           self.inputLastPublish = receivedAt
                           self.sourceActivity = self.sourceIDs.map { endpoint in
-                              self.name(endpoint) + ": \(self.receivedBySource[endpoint, default: 0]) packets"
+                              self.name(endpoint) + ": \(self.receivedBySource[endpoint, default: 0]) packets · \(self.musicalBytesBySource[endpoint, default: 0]) non-realtime bytes · \(self.attacksBySource[endpoint, default: 0]) attacks"
                           }.joined(separator: " · ")
                           let channels = self.inputChannels.sorted().map { String($0) }.joined(separator: ", ")
                           self.inputDiagnostics = "Input: \(self.inputPackets) packets · \(self.inputBytes) bytes · \(self.inputAttacks) attacks · \(self.inputReleases) releases · \(self.inputResets) resets · repeated \(self.inputRepeatedAttacks) · unmatched off \(self.inputUnmatchedReleases) · channels \(channels) · source \(self.name(source)) · Active Sensing FE: \(self.inputActiveSensing) · last non-realtime: \(self.inputLastMusicalRaw) · latest raw: \(preview)"
@@ -1626,7 +1632,7 @@ workflows:
                               if !midi.sourceActivity.isEmpty { Text(midi.sourceActivity).font(.caption.monospacedDigit()) }
                               Text(midi.inputDiagnostics).font(.caption2.monospacedDigit())
                               Button("Reset counters and refresh connections") { midi.resetInputDiagnostics(); midi.refresh() }
-                              Text("To capture an internal Disklavier performance, play it with USB MIDI Out / Keyboard Out enabled. The installed song catalogue is not supplied through standard MIDI.")
+                              Text("ENSPIRE Settings → Connection → MIDI I/O: select USB or MIDI+USB for MIDI OUT Port. Test Keyboard Out and Ensemble Out separately. Reset counters, play a physical key, then reset and play an internal song. Compare packets, non-realtime bytes and attacks for each source. Standard MIDI does not expose the song catalogue.")
                                   .font(.caption).foregroundStyle(.secondary)
                           }
                           Button(midi.isRecordingInput ? "Save incoming performance" : "Record incoming performance") {
