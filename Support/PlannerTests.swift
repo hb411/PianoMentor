@@ -37,6 +37,13 @@ import AudioToolbox
         close(slow.events[0].0, 1); close(slow.events[1].0, 2)
         let bars = ScoreTiming.measureStarts(meters: [.init(beat: 0, numerator: 4, denominator: 4), .init(beat: 8, numerator: 6, denominator: 8)], through: 14)
         precondition(bars == [0,4,8,11,14])
+        precondition(ScoreTiming.halfMeasureGuides(measures: bars, meters: [.init(beat: 0, numerator: 4, denominator: 4), .init(beat: 8, numerator: 6, denominator: 8)], through: 14) == [2,6])
+        let bass = MechanicalPlanner.build(notes: [note(0, 2, 60), note(2, 4, 60)], pedals: [], speed: 1,
+            minimumHold: 0.35, releaseGap: 0.18, fixedVelocity: false, includePedal: true)
+        precondition(bass.events.count == 4)
+        close(bass.events[0].0, 0); close(bass.events[1].0, 1.82); close(bass.events[2].0, 2); close(bass.events[3].0, 4)
+        let bassLimits = ScoreTiming.physicalLimits(events: bass.events, hold: 0.35, gap: 0.18)
+        close(bassLimits[2]!, 0.18)
         let assisted = ScoreTiming.assistedPedal(boundaries: [0,4,8], end: 12, speed: 1)
         precondition(assisted.count == 6 && assisted.first?.value == 127 && assisted.last?.value == 0)
         close(assisted[0].time, 0.1); close(assisted[1].time, 3.9)
