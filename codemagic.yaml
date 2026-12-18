@@ -454,6 +454,8 @@ workflows:
               private var outputAttacks = 0
               private var outputReleases = 0
               private var outputTrace: [String] = []
+              private var outputLastPublish = 0.0
+              @Published var mechanicalLegacyPackets = false
               @Published private(set) var songDisplayID = UUID()
               @Published private(set) var scoreGroups: [[Int]] = []
               @Published private(set) var scorePosition = -1
@@ -464,6 +466,7 @@ workflows:
                   songDiagnostics = ""
                   outputDiagnostics = ""
                   outputTrace.removeAll()
+                  outputLastPublish = 0
                   outputAttempts = 0; outputFailures = 0; outputAttacks = 0; outputReleases = 0
                   scoreGroups = []
                   scoreDurations = []
@@ -680,7 +683,7 @@ workflows:
                           self.scorePosition = visualCursor
                           if finished { self.stopPlayback() }
                       }
-                      if !local {
+                      if !local && (finished || i % 32 == 0) {
                           self.songDiagnostics = self.songDiagnostics.components(separatedBy: " · dispatched ").first ?? self.songDiagnostics
                           self.songDiagnostics += " · dispatched \(i)/\(timeline.count) events; accepted \(self.outputAttacks)/\(expectedAttacks) attacks"
                       }
@@ -735,6 +738,7 @@ workflows:
                   sounding.removeAll()
                   playbackNotes = []
                   lastPlaybackNotes = []
+                  if playbackDestination != nil { publishOutputDiagnostics() }
                   playbackDestination = nil
                   playbackUsesLocal = false
                   isPlaying = false
@@ -763,6 +767,7 @@ workflows:
                   let delay = local ? 0 : visualDelay
                   outputAttempts = 0; outputFailures = 0; outputAttacks = 0; outputReleases = 0
                   outputTrace.removeAll()
+                  outputLastPublish = 0
                   outputDiagnostics = ""
                   songDiagnostics = (local ? "Local test · velocity 75" : "Test · channel 1 · velocity 75 · destination: " + name(dest)) + String(format: " · hold %.0f ms · gap %.0f ms", duration * 1000, gap * 1000)
                   func advance(_ index: Int) {
@@ -799,6 +804,7 @@ workflows:
                                   DispatchQueue.main.asyncAfter(deadline: .now() + gap) { advance(index + 1) }
                               } else { advance(index + 1) }
                           } else {
+                              if !local { self.publishOutputDiagnostics() }
                               self.playbackDestination = nil
                               DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                                   guard let self, generation == self.playbackGeneration else { return }
@@ -819,7 +825,18 @@ workflows:
                   words.withUnsafeBufferPointer { ptr in
                       _ = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, packet, 0, 1, ptr.baseAddress!)
                   }
-                  let result = MIDISendEventList(outputPort, dest, &list)
+                  let result: OSStatus
+                  if mechanicalLegacyPackets {
+                      var legacy = MIDIPacketList()
+                      let first = MIDIPacketListInit(&legacy)
+                      let bytes = [status, note, velocity]
+                      let added = bytes.withUnsafeBufferPointer { buffer in
+                          MIDIPacketListAdd(&legacy, MemoryLayout<MIDIPacketList>.size, first, 0, buffer.count, buffer.baseAddress!)
+                      }
+                      result = added == nil ? OSStatus(-50) : MIDISend(outputPort, dest, &legacy)
+                  } else {
+                      result = MIDISendEventList(outputPort, dest, &list)
+                  }
                   if playbackDestination == dest {
                       outputAttempts += 1
                       if result != noErr { outputFailures += 1 }
@@ -831,11 +848,17 @@ workflows:
                           outputTrace.append("\(kind)\(note) ch\(Int(status & 0x0F) + 1) v\(velocity) [\(result)]")
                           if outputTrace.count > 16 { outputTrace.removeFirst() }
                       }
+                      let now = ProcessInfo.processInfo.systemUptime
+                      if result != noErr || now - outputLastPublish >= 0.25 {
+                          outputLastPublish = now
+                          publishOutputDiagnostics()
+                      }
+                  }
+                  if result != noErr { self.status = "MIDI send error: \(result)" }
+              }
+
+              private func publishOutputDiagnostics() {
                       outputDiagnostics = "CoreMIDI: \(outputAttempts) sends · \(outputAttacks) attacks · \(outputReleases) releases · \(outputFailures) errors\n" + outputTrace.joined(separator: " · ")
-                  }
-                  if result != noErr {
-                      self.status = "MIDI send error: \(result)"
-                  }
               }
           }
           SWIFT
@@ -1161,6 +1184,7 @@ workflows:
                   .sheet(isPresented: $settings) {
                       NavigationStack {
                           Form {
+                              Toggle("Legacy MIDI packet transport (diagnostic)", isOn: Binding(get: { midi.mechanicalLegacyPackets }, set: { midi.stopPlayback(); midi.mechanicalLegacyPackets = $0 }))
                               Toggle("Internal audio (experimental)", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
                               if midi.localAudio {
                                   Picker("Instrument", selection: Binding(get: { midi.instrument }, set: { midi.selectInstrument($0) })) {
