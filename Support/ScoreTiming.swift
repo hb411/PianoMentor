@@ -80,6 +80,21 @@ struct ScoreTiming {
         }
         return result
     }
+    // Reading guides split common-time measures into two half-bar patterns.
+    // They never change the actual metrical grid, pedal schedule or playback.
+    static func halfMeasureGuides(measures: [Double], meters: [Meter], through lastBeat: Double) -> [Double] {
+        let ordered = meters.sorted { $0.beat < $1.beat }
+        var result: [Double] = []
+        var meterIndex = 0
+        for (index, start) in measures.enumerated() {
+            while meterIndex+1 < ordered.count && ordered[meterIndex+1].beat <= start + 0.000001 { meterIndex += 1 }
+            let meter = ordered.isEmpty ? Meter(beat: 0, numerator: 4, denominator: 4) : ordered[meterIndex]
+            guard meter.numerator == 4 && meter.denominator == 4 else { continue }
+            let end = index+1 < measures.count ? measures[index+1] : lastBeat
+            if end > start + 2.000001 { result.append(start+2) }
+        }
+        return result
+    }
     // Assisted pedal: a new pedal stroke after each bar starts, lifted shortly
     // before the next bar. No synthetic changes when original CC64 exists.
     static func assistedPedal(boundaries: [Double], end: Double, speed: Double) -> [MechanicalPlanner.Pedal] {
