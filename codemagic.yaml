@@ -1447,9 +1447,8 @@ workflows:
                   }
                   return Array(Set(notes)).sorted().map { UInt8($0) }
               }
-              private var chordLibrary: some View {
-                  NavigationStack {
-                      Form {
+              private var chordControls: some View {
+                  Group {
                           Picker("Root", selection: $root) {
                               ForEach(roots.indices, id: \.self) { Text(roots[$0]).tag($0) }
                           }
@@ -1474,18 +1473,64 @@ workflows:
                           Toggle("Arpeggiate", isOn: $arpeggio)
                           Text("Tempo: \(Int(bpm)) BPM")
                           Slider(value: $bpm, in: 40...180, step: 1)
-                          Text(roots[root] + " " + shapes[quality].0 + (slashBass >= 0 ? "/" + roots[slashBass] : "")).font(.headline)
-                          Text(chordNotes.map { noteName(Int($0)) }.joined(separator: " – "))
-                          ScoreZoomBar()
-                          LivePitchStaff(notes: Set(chordNotes.map(Int.init)), liveMode: true).frame(height: 160)
-                          KeyboardRangeBar()
-                          KeyboardView(activeNotes: Set(chordNotes.map(Int.init))).frame(height: 120)
-                          Button("Play selected chord") {
-                              midi.playSequence(arpeggio ? chordNotes.map { [$0] } : [chordNotes], duration: 60 / bpm)
+
+                  }
+              }
+              private var chordPlaybackControls: some View {
+                  HStack {
+                      Button("Play selected chord") {
+                          midi.playSequence(arpeggio ? chordNotes.map { [$0] } : [chordNotes], duration: 60 / bpm)
+                      }.buttonStyle(.borderedProminent)
+                      Button("Stop", role: .destructive) { midi.stopPlayback() }
+                          .buttonStyle(.bordered)
+                  }
+              }
+              private var chordTitle: some View {
+                  VStack(spacing: 4) {
+                      Text(roots[root] + " " + shapes[quality].0 + (slashBass >= 0 ? "/" + roots[slashBass] : "")).font(.title2.bold())
+                      Text(chordNotes.map { noteName(Int($0)) }.joined(separator: " – "))
+                          .font(.headline).lineLimit(1).minimumScaleFactor(0.5)
+                  }.frame(maxWidth: .infinity)
+              }
+              private var chordLibrary: some View {
+                  NavigationStack {
+                      GeometryReader { geo in
+                          if geo.size.width >= 700 && geo.size.height >= 350 {
+                              // Keep the chord settings and the musical preview visible
+                              // together in landscape instead of a narrow modal sheet.
+                              HStack(spacing: 0) {
+                                  Form { chordControls }
+                                      .frame(width: min(390, geo.size.width * 0.36))
+                                  Divider()
+                                  VStack(spacing: 8) {
+                                      chordTitle
+                                      ScoreZoomBar()
+                                      LivePitchStaff(notes: Set(chordNotes.map(Int.init)), liveMode: true)
+                                          .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                      KeyboardRangeBar()
+                                      KeyboardView(activeNotes: Set(chordNotes.map(Int.init)), allowRangePinch: true)
+                                          .frame(height: max(75, min(180, geo.size.height * 0.28)))
+                                      chordPlaybackControls
+                                  }
+                                  .padding(12)
+                                  .frame(maxWidth: .infinity, maxHeight: .infinity)
+                              }
+                          } else {
+                              // Narrow portrait/windows retain every control in a
+                              // scrollable full-window layout.
+                              Form {
+                                  chordControls
+                                  chordTitle
+                                  ScoreZoomBar()
+                                  LivePitchStaff(notes: Set(chordNotes.map(Int.init)), liveMode: true).frame(height: 180)
+                                  KeyboardRangeBar()
+                                  KeyboardView(activeNotes: Set(chordNotes.map(Int.init))).frame(height: 120)
+                                  chordPlaybackControls
+                              }
                           }
-                          Button("Stop", role: .destructive) { midi.stopPlayback() }
                       }
                       .navigationTitle("Chord Library")
+                      .navigationBarTitleDisplayMode(.inline)
                       .toolbar { Button("Done") { midi.stopPlayback(); library = false } }
                       .onChange(of: quality) { _, _ in inversion = 0 }
                   }
@@ -1593,9 +1638,9 @@ workflows:
                   }
                   .padding(compact ? 4 : 8)
                   }
-                  .sheet(isPresented: $library) { chordLibrary }
+                  .fullScreenCover(isPresented: $library) { chordLibrary }
                   .fullScreenCover(isPresented: $musicLibrary) { musicLibraryView }
-                  .sheet(isPresented: $settings) {
+                  .fullScreenCover(isPresented: $settings) {
                       NavigationStack {
                           Form {
                               Toggle("Legacy MIDI packet transport (diagnostic)", isOn: Binding(get: { midi.mechanicalLegacyPackets }, set: { midi.stopPlayback(); midi.mechanicalLegacyPackets = $0 }))
