@@ -1535,108 +1535,76 @@ workflows:
                       .onChange(of: quality) { _, _ in inversion = 0 }
                   }
               }
+              private func freePlayMenuButton(_ title: String, compact: Bool, destructive: Bool = false, action: @escaping () -> Void) -> some View {
+                  Button(role: destructive ? .destructive : nil, action: action) {
+                      Text(title)
+                          .font(compact ? .caption : .subheadline)
+                          .lineLimit(2).minimumScaleFactor(0.75)
+                          .multilineTextAlignment(.center)
+                          .frame(maxWidth: .infinity, minHeight: compact ? 26 : 32)
+                  }
+              }
               var body: some View {
                   GeometryReader { geo in
-                  let compact = geo.size.height < 550
-                  VStack(spacing: compact ? 4 : 8) {
-                      HStack {
-                          VStack(alignment: .leading, spacing: 2) {
-                              Text("PianoMentor").font(compact ? .headline : .title2.bold())
-                              Text(midi.localAudio ? "Free Play · Internal piano" : "Free Play · External MIDI").foregroundStyle(.secondary)
-                              Text(midi.sources.isEmpty ? "No MIDI input" : midi.sources.joined(separator: " · "))
-                                  .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                          }
-                          Spacer()
-                          Text(midi.status).padding(.horizontal, 14).padding(.vertical, 8).background(.thinMaterial).clipShape(Capsule())
-                      }
-                      .padding(.horizontal)
-
+                      let compact = geo.size.height < 600
+                      let columns = Array(repeating: GridItem(.flexible(), spacing: 6),
+                          count: geo.size.width >= 650 || geo.size.height < 500 ? 4 : 2)
                       let shownNotes = midi.activeNotes.union(midi.heldTouchNotes).union(midi.playbackNotes)
-                      Text(chordName(shownNotes) ?? " ")
-                          .font(.title.bold())
-                          .lineLimit(1)
-                          .minimumScaleFactor(0.5)
-                          .frame(height: compact ? 23 : 30)
-                          .frame(maxWidth: .infinity)
-                      Text(shownNotes.isEmpty ? "—" : shownNotes.sorted().map { noteName($0) }.joined(separator: " – "))
-                          .font(.system(size: 42, weight: .bold, design: .rounded))
-                          .lineLimit(1)
-                          .minimumScaleFactor(0.3)
-                          .frame(height: compact ? 30 : 44)
-                          .frame(maxWidth: .infinity)
-                      Text(midi.lastNote.map { "MIDI note \($0) · velocity \(midi.lastVelocity)" } ?? "Play the touchscreen or a MIDI keyboard")
-                          .font(compact ? .caption : .subheadline).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.6).frame(height: compact ? 16 : 22)
-
-                      LivePitchStaff(notes: shownNotes, liveMode: true)
-                          .frame(maxWidth: .infinity).frame(height: max(85, min(320, geo.size.height * (compact ? 0.25 : 0.32)))).padding(.horizontal)
-                      ScoreZoomBar().padding(.horizontal)
-                      HStack {
-                          Button(midi.localAudio ? "Audio: internal piano" : "Audio: external MIDI") { midi.setLocalAudio(!midi.localAudio) }
-                              .buttonStyle(.bordered).font(.caption)
-                          KeyboardRangeBar()
-                      }
-                      KeyboardView(activeNotes: shownNotes, onDown: { note, timestamp in midi.touchOn(UInt8(note), timestamp: timestamp) }, onUp: { midi.touchOff(UInt8($0)) })
-                          .frame(height: max(60, min(190, geo.size.height * (compact ? 0.20 : 0.23)))).padding(.horizontal)
-                      // Touches on the keyboard no longer compete with a scroll gesture.
-                      ScrollView {
-                      VStack(spacing: 8) {
-                      Button { midi.playC4() } label: {
-                          Label(midi.localAudio ? "Play C4 locally" : "Play C4 on Yamaha", systemImage: "pianokeys")
-                              .font(.title2.bold()).frame(maxWidth: 420).padding()
-                      }.buttonStyle(.borderedProminent)
-
-                      LazyVGrid(columns: [GridItem(.adaptive(minimum: 135))], spacing: 8) {
-                          Button("Settings") { settings = true }
-                          Button("Chord Library") { library = true }
-                          Button("MIDI Library") { musicLibrary = true }
-                          Button("Play C major chord") { midi.playChord() }
-                          Button("Play short passage") { midi.playPassage() }
-                          Button("Test eight mechanical keys") { midi.playMechanicalProbe() }
-                          Button("Stop", role: .destructive) { midi.stopPlayback() }
-                      }.buttonStyle(.bordered)
-                      if !midi.outputDiagnostics.isEmpty {
-                          Text(midi.outputDiagnostics).font(.caption2).monospacedDigit()
-                              .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
-                      }
-
-                      HStack {
-                          Text("Visual delay: \(Int(midi.visualDelay * 1000)) ms").font(.caption)
-                          Slider(value: $midi.visualDelay, in: 0...0.8, step: 0.025)
-                      }.padding(.horizontal)
-                      HStack(spacing: 28) {
-                          VStack(alignment: .leading) {
-                              Text("INPUT").font(.caption.bold()).foregroundStyle(.secondary)
-                              Picker("MIDI input", selection: Binding(get: { midi.selectedSource }, set: { midi.selectSource($0) })) {
-                                  Text("All connected sources").tag(Optional<MIDIEndpointRef>.none)
-                                  ForEach(Array(midi.sourceIDs.enumerated()), id: \.element) { index, endpoint in
-                                      Text(index < midi.sources.count ? midi.sources[index] : "MIDI source").tag(Optional(endpoint))
-                                  }
-                              }.disabled(midi.isRecordingInput)
-                              if midi.sourceIDs.isEmpty { Text("No MIDI input detected").font(.caption2) }
-                              if !midi.sourceActivity.isEmpty { Text(midi.sourceActivity).font(.caption2) }
-                              Button(midi.isRecordingInput ? "Save MIDI recording" : "Record incoming MIDI") {
-                                  if midi.isRecordingInput { midi.saveInputRecording() } else { midi.startInputRecording() }
+                      VStack(spacing: compact ? 4 : 7) {
+                          HStack(alignment: .center) {
+                              VStack(alignment: .leading, spacing: 1) {
+                                  Text("PianoMentor").font(compact ? .headline : .title2.bold())
+                                  Text(midi.sources.isEmpty ? "No MIDI input" : midi.sources.joined(separator: " · "))
+                                      .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                               }
-                              if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption2) }
-                              Text(midi.inputDiagnostics).font(.caption2).monospacedDigit()
-                              Button("Reset input counters") { midi.resetInputDiagnostics() }
+                              Spacer()
+                              Text(midi.status).font(.caption).lineLimit(1).minimumScaleFactor(0.75)
+                                  .padding(.horizontal, 10).padding(.vertical, 4)
+                                  .background(.thinMaterial).clipShape(Capsule())
                           }
-                          VStack(alignment: .leading) {
-                              Text("OUTPUT").font(.caption.bold()).foregroundStyle(.secondary)
-                              Picker("MIDI output", selection: Binding(get: { midi.selectedDestination }, set: { midi.selectDestination($0) })) {
-                                      Text("Automatic").tag(Optional<MIDIEndpointRef>.none)
-                                      ForEach(Array(midi.destinationIDs.enumerated()), id: \.element) { index, endpoint in
-                                          Text(index < midi.destinations.count ? midi.destinations[index] : "MIDI Device").tag(Optional(endpoint))
-                                      }
-                                  }
+                          HStack(spacing: 8) {
+                              if let chord = chordName(shownNotes) {
+                                  Text(chord).font(.headline).foregroundStyle(.blue)
+                              }
+                              Text(shownNotes.isEmpty ? "Play the touchscreen or a MIDI keyboard" : shownNotes.sorted().map { noteName($0) }.joined(separator: " – "))
+                                  .font(shownNotes.isEmpty ? .subheadline : .title2.bold())
+                                  .lineLimit(1).minimumScaleFactor(0.4)
+                              Spacer(minLength: 0)
+                              if let note = midi.lastNote {
+                                  Text("MIDI \(note) · v\(midi.lastVelocity)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                              }
                           }
-                          Button("Refresh MIDI") { midi.refresh() }
-                      }.font(.footnote).padding(.bottom)
-                      }.padding(.horizontal)
+                          // The score is the flexible region; the two menu rows and
+                          // playable keyboard always reserve their own space.
+                          LivePitchStaff(notes: shownNotes, liveMode: true)
+                              .frame(maxWidth: .infinity, maxHeight: .infinity)
+                              .clipped()
+                              .layoutPriority(-1)
+                          ScoreZoomBar()
+                          HStack(spacing: 6) {
+                              Button(midi.localAudio ? "Audio: internal piano" : "Audio: external MIDI") { midi.setLocalAudio(!midi.localAudio) }
+                                  .buttonStyle(.bordered).font(.caption).lineLimit(1).minimumScaleFactor(0.75)
+                              KeyboardRangeBar()
+                          }
+                          KeyboardView(activeNotes: shownNotes, onDown: { note, timestamp in midi.touchOn(UInt8(note), timestamp: timestamp) }, onUp: { midi.touchOff(UInt8($0)) })
+                              .frame(height: max(54, min(160, geo.size.height * (compact ? 0.19 : 0.22))))
+                          // These are normal fixed-height buttons, not a scroll view.
+                          LazyVGrid(columns: columns, spacing: 4) {
+                              freePlayMenuButton("Settings", compact: compact) { settings = true }
+                              freePlayMenuButton("Chord Library", compact: compact) { library = true }
+                              freePlayMenuButton("MIDI Library", compact: compact) { musicLibrary = true }
+                              freePlayMenuButton("Stop", compact: compact, destructive: true) { midi.stopPlayback() }
+                              freePlayMenuButton(midi.localAudio ? "Play C4 locally" : "Play C4 on Yamaha", compact: compact) { midi.playC4() }
+                              freePlayMenuButton("Play C major chord", compact: compact) { midi.playChord() }
+                              freePlayMenuButton("Play short passage", compact: compact) { midi.playPassage() }
+                              freePlayMenuButton("Test eight mechanical keys", compact: compact) { midi.playMechanicalProbe() }
+                          }
+                          .buttonStyle(.bordered)
+                          .controlSize(compact ? .small : .regular)
+                          .fixedSize(horizontal: false, vertical: true)
                       }
-                      .frame(maxHeight: .infinity)
-                  }
-                  .padding(compact ? 4 : 8)
+                      .padding(compact ? 6 : 10)
+                      .frame(maxWidth: .infinity, maxHeight: .infinity)
                   }
                   .fullScreenCover(isPresented: $library) { chordLibrary }
                   .fullScreenCover(isPresented: $musicLibrary) { musicLibraryView }
@@ -1644,6 +1612,30 @@ workflows:
                       NavigationStack {
                           Form {
                               Toggle("Legacy MIDI packet transport (diagnostic)", isOn: Binding(get: { midi.mechanicalLegacyPackets }, set: { midi.stopPlayback(); midi.mechanicalLegacyPackets = $0 }))
+                              Section("MIDI connections and diagnostics") {
+                                  Picker("MIDI input", selection: Binding(get: { midi.selectedSource }, set: { midi.selectSource($0) })) {
+                                      Text("All connected sources").tag(Optional<MIDIEndpointRef>.none)
+                                      ForEach(Array(midi.sourceIDs.enumerated()), id: \.element) { index, endpoint in
+                                          Text(index < midi.sources.count ? midi.sources[index] : "MIDI source").tag(Optional(endpoint))
+                                      }
+                                  }.disabled(midi.isRecordingInput)
+                                  if midi.sourceIDs.isEmpty { Text("No MIDI input detected").font(.caption) }
+                                  if !midi.sourceActivity.isEmpty { Text(midi.sourceActivity).font(.caption) }
+                                  Button(midi.isRecordingInput ? "Save MIDI recording" : "Record incoming MIDI") {
+                                      if midi.isRecordingInput { midi.saveInputRecording() } else { midi.startInputRecording() }
+                                  }
+                                  if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
+                                  Text(midi.inputDiagnostics).font(.caption.monospacedDigit())
+                                  Button("Reset input counters") { midi.resetInputDiagnostics() }
+                                  Picker("MIDI output", selection: Binding(get: { midi.selectedDestination }, set: { midi.selectDestination($0) })) {
+                                      Text("Automatic").tag(Optional<MIDIEndpointRef>.none)
+                                      ForEach(Array(midi.destinationIDs.enumerated()), id: \.element) { index, endpoint in
+                                          Text(index < midi.destinations.count ? midi.destinations[index] : "MIDI Device").tag(Optional(endpoint))
+                                      }
+                                  }
+                                  if !midi.outputDiagnostics.isEmpty { Text(midi.outputDiagnostics).font(.caption.monospacedDigit()) }
+                                  Button("Refresh MIDI") { midi.refresh() }
+                              }
                               Section("Disklavier live response") {
                                   Text(midi.touchDispatchDiagnostics).font(.caption.monospacedDigit())
                                   Text("Measures app-side MIDI dispatch, not physical key or sound latency. For live playing, check Yamaha ENSPIRE → Settings → Connection → MIDI I/O → MIDI IN Delay = OFF.")
