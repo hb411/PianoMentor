@@ -1013,6 +1013,23 @@ workflows:
                   isPlaying = false
               }
 
+              // Free Play emergency release is separate from the score player's
+              // transport Stop: it can also release a key whose note-off was lost.
+              func stopAllNotes() {
+                  let external = playbackDestination ?? touchDestination ?? (localAudio ? nil : (selectedDestination ?? MIDIGetDestination(0)))
+                  stopPlayback()
+                  for channel in UInt8(0)...UInt8(15) {
+                      for controller: UInt8 in [64, 123] {
+                          if let dest = external, destinationIDs.contains(dest) {
+                              send(status: 0xB0 | channel, note: controller, velocity: 0, to: dest)
+                          }
+                          if localAudio && audioReady {
+                              sampler.sendController(controller, withValue: 0, onChannel: channel)
+                          }
+                      }
+                  }
+              }
+
               func testSustainPedal() {
                   stopPlayback()
                   let dest = selectedDestination ?? MIDIGetDestination(0)
@@ -1574,7 +1591,7 @@ workflows:
                                   Text("MIDI \(note) · v\(midi.lastVelocity)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                               }
                           }
-                          // The score is the flexible region; the two menu rows and
+                          // The score is the flexible region; the main menu and
                           // playable keyboard always reserve their own space.
                           LivePitchStaff(notes: shownNotes, liveMode: true)
                               .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1593,11 +1610,7 @@ workflows:
                               freePlayMenuButton("Settings", compact: compact) { settings = true }
                               freePlayMenuButton("Chord Library", compact: compact) { library = true }
                               freePlayMenuButton("MIDI Library", compact: compact) { musicLibrary = true }
-                              freePlayMenuButton("Stop", compact: compact, destructive: true) { midi.stopPlayback() }
-                              freePlayMenuButton(midi.localAudio ? "Play C4 locally" : "Play C4 on Yamaha", compact: compact) { midi.playC4() }
-                              freePlayMenuButton("Play C major chord", compact: compact) { midi.playChord() }
-                              freePlayMenuButton("Play short passage", compact: compact) { midi.playPassage() }
-                              freePlayMenuButton("Test eight mechanical keys", compact: compact) { midi.playMechanicalProbe() }
+                              freePlayMenuButton("Stop all notes", compact: compact, destructive: true) { midi.stopAllNotes() }
                           }
                           .buttonStyle(.bordered)
                           .controlSize(compact ? .small : .regular)
@@ -1635,6 +1648,13 @@ workflows:
                                   }
                                   if !midi.outputDiagnostics.isEmpty { Text(midi.outputDiagnostics).font(.caption.monospacedDigit()) }
                                   Button("Refresh MIDI") { midi.refresh() }
+                              }
+                              Section("Hardware tests") {
+                                  Button(midi.localAudio ? "Play C4 locally" : "Play C4 on Yamaha") { midi.playC4() }
+                                  Button("Play C major chord") { midi.playChord() }
+                                  Button("Play short passage") { midi.playPassage() }
+                                  Button("Test eight mechanical keys") { midi.playMechanicalProbe() }
+                                  Button("Stop all notes", role: .destructive) { midi.stopAllNotes() }
                               }
                               Section("Disklavier live response") {
                                   Text(midi.touchDispatchDiagnostics).font(.caption.monospacedDigit())
