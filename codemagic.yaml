@@ -444,7 +444,9 @@ workflows:
                   if isPlaying { stopPlayback() }
                   if touchNotes.isEmpty { touchUsesLocal = localAudio }
                   if touchUsesLocal {
-                      do { try configureAudio() } catch { status = error.localizedDescription; return }
+                      if !engine.isRunning || loadedInstrument != instrument {
+                          do { try configureAudio() } catch { status = error.localizedDescription; return }
+                      }
                       sampler.startNote(note, withVelocity: 85, onChannel: 0)
                   } else {
                       guard MIDIGetNumberOfDestinations() > 0 else { status = "Select internal audio in Settings"; return }
@@ -471,8 +473,13 @@ workflows:
                       audioReady = true
                   }
                   if !engine.isRunning {
-                      try AVAudioSession.sharedInstance().setCategory(.playback)
-                      try AVAudioSession.sharedInstance().setActive(true)
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback)
+                      // A preferred 5 ms buffer reduces touch-to-audio delay on supported routes.
+                      // Actual buffer duration is determined by the device and output route.
+                      try? session.setPreferredIOBufferDuration(0.005)
+                      try session.setActive(true)
+                      engine.prepare()
                       try engine.start()
                   }
                   if loadedInstrument != instrument {
@@ -513,6 +520,10 @@ workflows:
               func setLocalAudio(_ enabled: Bool) {
                   stopPlayback()
                   localAudio = enabled
+                  if enabled {
+                      do { try configureAudio() }
+                      catch { status = error.localizedDescription }
+                  }
               }
 
               @Published var songTempo = 1.0
@@ -543,8 +554,36 @@ workflows:
               @Published private(set) var scoreGroups: [[Int]] = []
               @Published private(set) var scorePosition = -1
               @Published private(set) var scoreDurations: [[Double]] = []
-              func playSong(_ url: URL) {
+              private var selectedSeekBeat: Double?
+              private var resumeAfterScrub = false
+              func beginScoreScrub() {
+                  let wasPlaying = isPlaying
                   stopPlayback()
+                  resumeAfterScrub = wasPlaying
+              }
+              func previewScoreSeek(_ beat: Double) {
+                  guard let index = scoreBeats.indices.min(by: { abs(scoreBeats[$0] - beat) < abs(scoreBeats[$1] - beat) }) else { return }
+                  selectedSeekBeat = scoreBeats[index]
+                  scorePlayheadBeat = scoreBeats[index]
+                  scorePosition = index - 1
+              }
+              func endScoreScrub(_ url: URL) {
+                  let resume = resumeAfterScrub
+                  resumeAfterScrub = false
+                  if resume { resumeSong(url) }
+              }
+              func resumeSong(_ url: URL) {
+                  playSong(url, fromBeat: selectedSeekBeat)
+              }
+              func pauseSong() {
+                  let beat = scorePlayheadBeat
+                  stopPlayback()
+                  previewScoreSeek(beat)
+              }
+              func playSong(_ url: URL, fromBeat: Double? = nil) {
+                  stopPlayback()
+                  selectedSeekBeat = nil
+                  resumeAfterScrub = false
                   songDisplayID = UUID()
                   songDiagnostics = ""
                   outputDiagnostics = ""
@@ -676,9 +715,30 @@ workflows:
                   if originalPedals == 0 && !pedalEvents.isEmpty { songDiagnostics += " · assisted pedal: \(pedalEvents.count) events" }
                   let velocityTest = !local && mechanicalVelocityTest
                   if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
+                  let notationTimes = notation.keys.sorted()
+                  let seekIndex = fromBeat.flatMap { beat in
+                      notationTimes.indices.min(by: { abs((notationBeats[notationTimes[$0]] ?? 0) - beat) < abs((notationBeats[notationTimes[$1]] ?? 0) - beat) })
+                  }
+                  let startTime = seekIndex.map { notationTimes[$0] } ?? 0
+                  let remainingNotes = noteSpans.filter { $0.start >= startTime }
+                  // Rebuild note pairs at the selected onset: never send orphan releases
+                  // or replay attacks from before the chosen position.
+                  if seekIndex != nil {
+                      events = events.filter { $0.3 & 0xF0 == 0xB0 }
+                      for n in remainingNotes {
+                          let channel: UInt8 = flatten ? 0 : n.channel
+                          events.append((n.start, n.pitch, n.velocity, 0x90 | channel))
+                          events.append((n.end, n.pitch, 0, 0x80 | channel))
+                      }
+                      events = events.enumerated().sorted { lhs, rhs in
+                          if lhs.element.0 != rhs.element.0 { return lhs.element.0 < rhs.element.0 }
+                          let lp = eventPriority(lhs.element.3), rp = eventPriority(rhs.element.3)
+                          return lp == rp ? lhs.offset < rhs.offset : lp < rp
+                      }.map { $0.element }
+                  }
                   var timeline = events.map { ($0.0 / speed, $0.1, velocityTest && $0.3 & 0xF0 == 0x90 ? UInt8(75) : $0.2, $0.3) }
                   if flatten {
-                      let plan = MechanicalPlanner.build(notes: noteSpans, pedals: pedalEvents, speed: speed,
+                      let plan = MechanicalPlanner.build(notes: remainingNotes, pedals: pedalEvents, speed: speed,
                           minimumHold: mechanicalMinimumHold ? mechanicalHoldSeconds : 0,
                           releaseGap: mechanicalMinimumHold ? 0.045 : 0,
                           fixedVelocity: velocityTest, includePedal: mechanicalSustain)
@@ -687,6 +747,23 @@ workflows:
                       songDiagnostics += " · acoustic gates: \(expectedAttacks) attacks · \(plan.extended) extended, \(plan.shortened) shortened, \(plan.coalesced) merged, \(plan.constrained) fast repeats"
                   } else if !mechanicalSustain {
                       timeline.removeAll { $0.3 & 0xF0 == 0xB0 }
+                  }
+                  if seekIndex != nil {
+                      let cutoff = startTime / speed
+                      var pedalState: [UInt8: UInt8] = [:]
+                      for event in timeline where event.0 < cutoff && event.3 & 0xF0 == 0xB0 {
+                          pedalState[event.3 & 0x0F] = event.2
+                      }
+                      timeline.removeAll { $0.0 < cutoff }
+                      // Restore the last pedal position only if the selected onset
+                      // does not already contain a pedal command for that channel.
+                      let explicitPedals = Set(timeline.filter { $0.0 == cutoff && $0.3 & 0xF0 == 0xB0 }.map { $0.3 & 0x0F })
+                      let restored: [(Double, UInt8, UInt8, UInt8)] = pedalState.keys.sorted().compactMap { channel in
+                          guard !explicitPedals.contains(channel), let value = pedalState[channel], value > 0 else { return nil }
+                          return (cutoff, 64, value, 0xB0 | channel)
+                      }
+                      timeline.insert(contentsOf: restored, at: 0)
+                      expectedAttacks = timeline.filter { $0.3 & 0xF0 == 0x90 }.count
                   }
                   guard !timeline.isEmpty else { status = "No playable MIDI events"; return }
                   if !local && mechanicalDurationTest {
@@ -698,18 +775,9 @@ workflows:
                       songDiagnostics = importSummary + " · " + songDiagnostics + " · imported pitches via probe scheduler"
                       return
                   }
-                  var onsetTimes: [Double] = []
-                  var groups: [[Int]] = []
-                  for event in timeline where event.3 & 0xF0 == 0x90 {
-                      if onsetTimes.last == event.0 {
-                          groups[groups.count - 1].append(Int(event.1))
-                      } else {
-                          onsetTimes.append(event.0)
-                          groups.append([Int(event.1)])
-                      }
-                  }
-                  scoreGroups = groups.map { Array(Set($0)).sorted() }
-                  let notationTimes = notation.keys.sorted()
+                  // Keep the entire score visible even when playback starts halfway through.
+                  let onsetTimes = notationTimes.map { $0 / speed }
+                  scoreGroups = notationTimes.map { (notation[$0] ?? [:]).keys.sorted() }
                   scoreDurations = notationTimes.map { time in
                       let pitches = notation[time] ?? [:]
                       return pitches.keys.sorted().map { pitches[$0] ?? 1 }
@@ -721,7 +789,11 @@ workflows:
                           bundledBach ? (notationChannels[time]?[pitch] == 0 ? 0 : 1) : (pitch < 60 ? 0 : 1)
                       }
                   }
-                  var cursor = -1
+                  var cursor = (seekIndex ?? 0) - 1
+                  if let index = seekIndex, scoreBeats.indices.contains(index) {
+                      scorePosition = index - 1
+                      scorePlayheadBeat = scoreBeats[index]
+                  }
                   playbackUsesLocal = local
                   if !local {
                       playbackDestination = dest
@@ -852,7 +924,12 @@ workflows:
                       if finished { return }
                       waitForGroup(i, remaining: max(0, timeline[i].0 - cutoff))
                   }
-                  waitForGroup(0, remaining: max(0, timeline[0].0))
+                  if seekIndex != nil {
+                      // After an acoustic stop, allow the mechanism to release before a fresh attack.
+                      DispatchQueue.main.asyncAfter(deadline: .now() + (local ? 0 : 0.12)) { advance(0) }
+                  } else {
+                      waitForGroup(0, remaining: max(0, timeline[0].0))
+                  }
               }
               private var songChannels: Set<UInt8> = []
               private var songSounding: Set<UInt16> = []
@@ -866,6 +943,7 @@ workflows:
               @Published var lastPlaybackNotes: Set<Int> = []
 
               func stopPlayback() {
+                  resumeAfterScrub = false
                   for note in Array(touchNotes) { touchOff(note) }
                   playbackGeneration += 1
                   for key in songSounding {
@@ -1262,9 +1340,9 @@ workflows:
                               Button("Done") { midi.stopPlayback(); musicLibrary = false }
                           }
                           HStack(spacing: 12) {
-                              Button { if let selectedSong { midi.playSong(selectedSong) } } label: { Label("Play", systemImage: "play.fill") }
+                              Button { if let selectedSong { midi.resumeSong(selectedSong) } } label: { Label("Play", systemImage: "play.fill") }
                                   .disabled(midi.isPlaying || selectedSong == nil)
-                              Button { midi.stopPlayback() } label: { Label("Stop", systemImage: "stop.fill") }
+                              Button { midi.pauseSong() } label: { Label("Stop", systemImage: "stop.fill") }
                                   .disabled(!midi.isPlaying)
                               Text("Tempo")
                               Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
@@ -1282,7 +1360,10 @@ workflows:
                           }
                           SongCursorStaff(groups: midi.scoreGroups, durations: midi.scoreDurations, position: midi.scorePosition,
                               beats: midi.scoreBeats, hands: midi.scoreHands, measures: midi.scoreMeasures,
-                              playhead: midi.scorePlayheadBeat, activeNotes: midi.playbackNotes, meter: midi.scoreMeter)
+                              playhead: midi.scorePlayheadBeat, activeNotes: midi.playbackNotes, meter: midi.scoreMeter,
+                              onScrubStart: { midi.beginScoreScrub() },
+                              onScrub: { midi.previewScoreSeek($0) },
+                              onScrubEnd: { if let selectedSong { midi.endScoreScrub(selectedSong) } })
                               .id(midi.songDisplayID)
                               .frame(maxWidth: .infinity, maxHeight: .infinity)
                           HStack {
@@ -1594,6 +1675,7 @@ workflows:
                   if v.whites != whites { v.releaseAll() }
                   v.whites = whites; v.blackNotes = blackNotes
                   v.down = down; v.up = up
+                  v.enableImmediateTouches()
               }
               static func dismantleUIView(_ v: Surface, coordinator: ()) { v.releaseAll() }
               final class Surface: UIView {
@@ -1602,6 +1684,17 @@ workflows:
                   var down: ((Int) -> Void)?
                   var up: ((Int) -> Void)?
                   var held: [ObjectIdentifier: Int] = [:]
+                  override func didMoveToWindow() {
+                      super.didMoveToWindow()
+                      enableImmediateTouches()
+                  }
+                  func enableImmediateTouches() {
+                      var ancestor = superview
+                      while let view = ancestor {
+                          if let scroll = view as? UIScrollView { scroll.delaysContentTouches = false }
+                          ancestor = view.superview
+                      }
+                  }
                   func note(at p: CGPoint) -> Int? {
                       guard !whites.isEmpty, bounds.width > 0, bounds.contains(p) else { return nil }
                       let w = bounds.width / CGFloat(whites.count)
@@ -1673,6 +1766,10 @@ workflows:
               let playhead: Double
               let activeNotes: Set<Int>
               let meter: String
+              let onScrubStart: () -> Void
+              let onScrub: (Double) -> Void
+              let onScrubEnd: () -> Void
+              @State private var dragScroll: CGFloat?
               @AppStorage("scoreZoom") private var zoom = 1.0
               private func degree(_ note: Int) -> Int {
                   (note / 12 - 1) * 7 + [0,0,1,1,2,3,3,4,4,5,5,6][note % 12]
@@ -1694,6 +1791,7 @@ workflows:
                   let color: Color
               }
               var body: some View {
+                  GeometryReader { geo in
                   Canvas { context, size in
                       guard size.width > 70, size.height > 55 else { return }
                       let margin: CGFloat = 66
@@ -1702,7 +1800,7 @@ workflows:
                       // Score moves right-to-left after the cursor reaches the reading anchor.
                       let beatWidth = max(34, min(148, available / 8 * CGFloat(zoom)))
                       let cursor = max(0, playhead)
-                      let scroll = max(0, CGFloat(cursor) * beatWidth - available * 0.60)
+                      let scroll = dragScroll ?? max(0, CGFloat(cursor) * beatWidth - available * 0.60)
                       func x(_ beat: Double) -> CGFloat { margin + 18 + CGFloat(beat) * beatWidth - scroll }
                       let leftBeat = max(0, Double((scroll-30) / beatWidth))
                       let rightBeat = Double((scroll + available + 30) / beatWidth)
@@ -1802,7 +1900,27 @@ workflows:
                           }
                       }
                   }
+                  .contentShape(Rectangle())
+                  .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                      .onChanged { value in
+                          guard !beats.isEmpty, geo.size.width > 70 else { return }
+                          let available = geo.size.width - 66
+                          let beatWidth = max(34, min(148, available / 8 * CGFloat(zoom)))
+                          if dragScroll == nil {
+                              dragScroll = max(0, CGFloat(playhead) * beatWidth - available * 0.60)
+                              onScrubStart()
+                          }
+                          let beat = Double((value.location.x - 84 + (dragScroll ?? 0)) / beatWidth)
+                          onScrub(max(0, beat))
+                      }
+                      .onEnded { _ in
+                          guard dragScroll != nil else { return }
+                          dragScroll = nil
+                          onScrubEnd()
+                      })
                   .accessibilityLabel("Scrolling MIDI score, onset \(max(0, position+1)) of \(groups.count)")
+                  .accessibilityHint("Tap or drag across the score to replay an earlier passage.")
+                  }
               }
           }
 
