@@ -155,6 +155,8 @@ workflows:
               @Published private(set) var inputDiagnostics = "No note messages received"
               private var inputPackets = 0
               private var inputBytes = 0
+              private var inputActiveSensing = 0
+              private var inputLastMusicalRaw = "—"
               private var inputAttacks = 0
               private var inputReleases = 0
               private var inputResets = 0
@@ -162,7 +164,7 @@ workflows:
               private var inputUnmatchedReleases = 0
               private var inputChannels: Set<Int> = []
               func resetInputDiagnostics() {
-                  inputPackets = 0; inputBytes = 0
+                  inputPackets = 0; inputBytes = 0; inputActiveSensing = 0; inputLastMusicalRaw = "—"
                   inputAttacks = 0; inputReleases = 0; inputResets = 0
                   inputRepeatedAttacks = 0; inputUnmatchedReleases = 0
                   inputChannels.removeAll()
@@ -299,7 +301,8 @@ workflows:
                       self.receivedBySource = self.receivedBySource.filter { currentSources.contains($0.key) }
                       if self.inputPackets == 0 { self.inputDiagnostics = "No incoming packets yet · " + connectionResults.joined(separator: " · ") }
                       self.held = self.held.filter { currentSources.contains(UInt32($0.key >> 16)) }
-                      self.activeNotes = Set(self.held.values)
+                      let newNotes = Set(self.held.values)
+                      if self.activeNotes != newNotes { self.activeNotes = newNotes }
                       if let last = self.lastNote, !self.activeNotes.contains(last) { self.lastNote = self.activeNotes.max() }
                       self.destinationIDs = (0..<MIDIGetNumberOfDestinations()).map { MIDIGetDestination($0) }
                       let lostPlayback = self.playbackDestination.map { !self.destinationIDs.contains($0) } ?? false
@@ -330,13 +333,18 @@ workflows:
                   var bytes: [UInt8] = []
                   let packetCount = Int(packetList.pointee.numPackets)
                   var byteCount = 0
+                  var sensingCount = 0
+                  var nonRealtimePreview: [UInt8] = []
                   var rawPreview: [UInt8] = []
                   for _ in 0..<packetCount {
                       byteCount += Int(packet.pointee.length)
                       let data = UnsafeRawPointer(packet).advanced(by: dataOffset).assumingMemoryBound(to: UInt8.self)
                       let raw = UnsafeBufferPointer(start: data, count: Int(packet.pointee.length))
                       if rawPreview.count < 24 { rawPreview.append(contentsOf: raw.prefix(24 - rawPreview.count)) }
-                      bytes.append(contentsOf: raw.filter { $0 < 0xF8 })
+                      sensingCount += raw.filter { $0 == 0xFE }.count
+                      let musicalBytes = raw.filter { $0 < 0xF8 }
+                      if nonRealtimePreview.count < 24 { nonRealtimePreview.append(contentsOf: musicalBytes.prefix(24 - nonRealtimePreview.count)) }
+                      bytes.append(contentsOf: musicalBytes)
                       packet = UnsafePointer(MIDIPacketNext(UnsafeMutablePointer(mutating: packet)))
                   }
                   inputParserLock.lock()
@@ -368,12 +376,16 @@ workflows:
                   inputParserLock.unlock()
 
                   let receivedBytes = byteCount
+                  let receivedSensing = sensingCount
+                  let musicalPreview = nonRealtimePreview.map { String(format: "%02X", Int($0)) }.joined(separator: " ")
                   let receivedEvents = events
                   let preview = rawPreview.map { String(format: "%02X", Int($0)) }.joined(separator: " ")
                   DispatchQueue.main.async {
                       guard self.connectedSources.contains(source) else { return }
                       self.inputPackets += packetCount
                       self.inputBytes += receivedBytes
+                      self.inputActiveSensing += receivedSensing
+                      if !musicalPreview.isEmpty { self.inputLastMusicalRaw = musicalPreview }
                       self.receivedBySource[source, default: 0] += packetCount
                       let selected = self.selectedSource == nil || self.selectedSource == source
                       for (key, note, velocity, on) in receivedEvents {
@@ -411,14 +423,14 @@ workflows:
                       if selected && !receivedEvents.isEmpty { self.status = "MIDI input · \(self.activeNotes.count) held" }
                       // Keep the latest raw packet visible but avoid expensive endpoint-name
                       // queries during every playback feedback callback.
-                      if receivedAt - self.inputLastPublish >= 0.25 || self.activeNotes.isEmpty {
+                      if receivedAt - self.inputLastPublish >= 0.25 {
                           self.inputLastPublish = receivedAt
                           self.sourceActivity = self.sourceIDs.map { endpoint in
                               self.name(endpoint) + ": \(self.receivedBySource[endpoint, default: 0]) packets"
                           }.joined(separator: " · ")
+                          let channels = self.inputChannels.sorted().map { String($0) }.joined(separator: ", ")
+                          self.inputDiagnostics = "Input: \(self.inputPackets) packets · \(self.inputBytes) bytes · \(self.inputAttacks) attacks · \(self.inputReleases) releases · \(self.inputResets) resets · repeated \(self.inputRepeatedAttacks) · unmatched off \(self.inputUnmatchedReleases) · channels \(channels) · source \(self.name(source)) · Active Sensing FE: \(self.inputActiveSensing) · last non-realtime: \(self.inputLastMusicalRaw) · latest raw: \(preview)"
                       }
-                      let channels = self.inputChannels.sorted().map { String($0) }.joined(separator: ", ")
-                      self.inputDiagnostics = "Input: \(self.inputPackets) packets · \(self.inputBytes) bytes · \(self.inputAttacks) attacks · \(self.inputReleases) releases · \(self.inputResets) resets · repeated \(self.inputRepeatedAttacks) · unmatched off \(self.inputUnmatchedReleases) · channels \(channels) · source \(self.name(source)) · raw \(preview)"
                   }
               }
 
@@ -1195,8 +1207,19 @@ workflows:
               @AppStorage("chordOctave") private var chordOctave = 4
               @AppStorage("appearanceMode") private var appearanceMode = 0
               @AppStorage("keyHighlight") private var keyHighlight = 0
-              @State private var settings = false
-              @State private var musicLibrary = false
+              private enum WorkspacePage: String, CaseIterable {
+                  case freePlay = "Free Play", settings = "Settings", chords = "Chord Library", midi = "MIDI Library"
+                  var symbol: String {
+                      switch self {
+                      case .freePlay: return "music.note"
+                      case .settings: return "gearshape"
+                      case .chords: return "pianokeys"
+                      case .midi: return "music.note.list"
+                      }
+                  }
+              }
+              @State private var page: WorkspacePage = .freePlay
+              @State private var sidebarVisible = false
               @State private var importingMIDI = false
               @State private var importedSongs: [URL] = []
               @State private var importError = ""
@@ -1269,6 +1292,7 @@ workflows:
                       midi.prepareSong(song)
                   }
                   showScorePlayer = true
+                  sidebarVisible = false
               }
               private var songSidebar: some View {
                   List {
@@ -1408,71 +1432,6 @@ workflows:
                       }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(12)
                   }
               }
-              private var musicLibraryView: some View {
-                  ZStack {
-                      if showScorePlayer {
-                          scorePlayerView
-                      } else {
-                          NavigationStack {
-                              GeometryReader { geo in
-                                  if geo.size.width >= 700 && geo.size.height >= 350 {
-                                      HStack(spacing: 0) {
-                                          songSidebar.frame(width: min(390, geo.size.width * 0.36))
-                                          Divider()
-                                          songPreview
-                                      }
-                                  } else {
-                                      songSidebar
-                                  }
-                              }
-                              .navigationTitle("MIDI Music Library")
-                              .navigationBarTitleDisplayMode(.inline)
-                              .toolbar { Button("Done") { midi.stopPlayback(); musicLibrary = false } }
-                              .onAppear {
-                                  refreshSongs()
-                                  if selectedSong.map({ importedSongs.contains($0) }) != true {
-                                      selectedSong = importedSongs.first
-                                      if let selectedSong { midi.prepareSong(selectedSong) }
-                                  } else if midi.scoreGroups.isEmpty, let selectedSong {
-                                      midi.prepareSong(selectedSong)
-                                  }
-                              }
-                      .fileImporter(isPresented: $importingMIDI, allowedContentTypes: [.midi, .folder], allowsMultipleSelection: true) { result in
-                          do {
-                              importError = ""
-                              var failures: [String] = []
-                              for url in try result.get() {
-                                  let access = url.startAccessingSecurityScopedResource()
-                                  defer { if access { url.stopAccessingSecurityScopedResource() } }
-                                  do {
-                                      let values = try url.resourceValues(forKeys: [.isDirectoryKey])
-                                      if values.isDirectory == true {
-                                          guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
-                                              throw NSError(domain: "PianoMentor", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot open MIDI folder"])
-                                          }
-                                          for case let file as URL in entries {
-                                              guard ["mid", "midi"].contains(file.pathExtension.lowercased()),
-                                                    (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                                              do { try importSong(file) }
-                                              catch { failures.append(file.lastPathComponent + ": " + error.localizedDescription) }
-                                          }
-                                      } else { try importSong(url) }
-                                  } catch { failures.append(url.lastPathComponent + ": " + error.localizedDescription) }
-                              }
-                              refreshSongs()
-                              if selectedSong == nil, let first = importedSongs.first {
-                                  selectedSong = first
-                                  midi.prepareSong(first)
-                              }
-                              importError = failures.joined(separator: "\n")
-                          } catch { importError = error.localizedDescription }
-                      }
-
-                          }
-                      }
-                  }
-                  .onDisappear { midi.stopPlayback(); showScorePlayer = false }
-              }
               private var scorePlayerView: some View {
                   GeometryReader { geo in
                       let compact = geo.size.width < 600
@@ -1482,13 +1441,14 @@ workflows:
                               Button {
                                   if midi.isPlaying { midi.pauseSong() }
                                   showScorePlayer = false
+                                  sidebarVisible = true
                               } label: { Label("Library", systemImage: "chevron.left") }
                               Spacer()
                               Text(selectedSong?.deletingPathExtension().lastPathComponent ?? "Score player")
                                   .font(compact ? .subheadline.weight(.semibold) : .title2.weight(.semibold))
                                   .lineLimit(1).minimumScaleFactor(0.6)
                               Spacer()
-                              Button("Done") { midi.stopPlayback(); musicLibrary = false }
+                              Button { midi.stopAllNotes() } label: { Image(systemName: "stop.circle").accessibilityLabel("Stop all notes") }
                           }
                           HStack(spacing: 12) {
                               Button { if let selectedSong { midi.resumeSong(selectedSong) } } label: { Label("Play", systemImage: "play.fill") }
@@ -1531,7 +1491,6 @@ workflows:
               @State private var voicing = 0
               @State private var arpeggio = false
               @State private var bpm = 90.0
-              @State private var library = false
               private let roots = ["C","C♯","D","E♭","E","F","F♯","G","A♭","A","B♭","B"]
               private let shapes: [(String, [Int])] = [
                   ("Major",[0,4,7]), ("Minor",[0,3,7]), ("7",[0,4,7,10]),
@@ -1610,47 +1569,18 @@ workflows:
                           .font(.headline).lineLimit(1).minimumScaleFactor(0.5)
                   }.frame(maxWidth: .infinity)
               }
-              private var chordLibrary: some View {
-                  NavigationStack {
-                      GeometryReader { geo in
-                          if geo.size.width >= 700 && geo.size.height >= 350 {
-                              // Keep the chord settings and the musical preview visible
-                              // together in landscape instead of a narrow modal sheet.
-                              HStack(spacing: 0) {
-                                  Form { chordControls }
-                                      .frame(width: min(390, geo.size.width * 0.36))
-                                  Divider()
-                                  VStack(spacing: 8) {
-                                      chordTitle
-                                      ScoreZoomBar()
-                                      LivePitchStaff(notes: Set(chordNotes.map(Int.init)), liveMode: true)
-                                          .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                      KeyboardRangeBar()
-                                      KeyboardView(activeNotes: Set(chordNotes.map(Int.init)), allowRangePinch: true)
-                                          .frame(height: max(75, min(180, geo.size.height * 0.28)))
-                                      chordPlaybackControls
-                                  }
-                                  .padding(12)
-                                  .frame(maxWidth: .infinity, maxHeight: .infinity)
-                              }
-                          } else {
-                              // Narrow portrait/windows retain every control in a
-                              // scrollable full-window layout.
-                              Form {
-                                  chordControls
-                                  chordTitle
-                                  ScoreZoomBar()
-                                  LivePitchStaff(notes: Set(chordNotes.map(Int.init)), liveMode: true).frame(height: 180)
-                                  KeyboardRangeBar()
-                                  KeyboardView(activeNotes: Set(chordNotes.map(Int.init))).frame(height: 120)
-                                  chordPlaybackControls
-                              }
-                          }
-                      }
-                      .navigationTitle("Chord Library")
-                      .navigationBarTitleDisplayMode(.inline)
-                      .toolbar { Button("Done") { midi.stopPlayback(); library = false } }
-                      .onChange(of: quality) { _, _ in inversion = 0 }
+              private var chordPreview: some View {
+                  GeometryReader { geo in
+                      VStack(spacing: 8) {
+                          chordTitle
+                          ScoreZoomBar()
+                          LivePitchStaff(notes: Set(chordNotes.map(Int.init)), liveMode: true)
+                              .frame(maxWidth: .infinity, maxHeight: .infinity)
+                          KeyboardRangeBar()
+                          KeyboardView(activeNotes: Set(chordNotes.map(Int.init)), allowRangePinch: true)
+                              .frame(height: max(64, min(160, geo.size.height * 0.25)))
+                          chordPlaybackControls
+                      }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
                   }
               }
               private func freePlayMenuButton(_ title: String, systemImage: String, compact: Bool, destructive: Bool = false, action: @escaping () -> Void) -> some View {
@@ -1662,11 +1592,11 @@ workflows:
                           .frame(maxWidth: .infinity, minHeight: compact ? 26 : 32)
                   }
               }
-              var body: some View {
+              private var freePlayPanel: some View {
                   GeometryReader { geo in
                       let compact = geo.size.height < 600
                       let columns = Array(repeating: GridItem(.flexible(), spacing: 6),
-                          count: geo.size.width >= 650 || geo.size.height < 500 ? 4 : 2)
+                          count: geo.size.width >= 650 ? 4 : 2)
                       let shownNotes = midi.activeNotes.union(midi.heldTouchNotes).union(midi.playbackNotes)
                       VStack(spacing: compact ? 4 : 7) {
                           HStack(alignment: .center) {
@@ -1707,9 +1637,9 @@ workflows:
                               .frame(height: max(54, min(160, geo.size.height * (compact ? 0.19 : 0.22))))
                           // These are normal fixed-height buttons, not a scroll view.
                           LazyVGrid(columns: columns, spacing: 4) {
-                              freePlayMenuButton("Settings", systemImage: "gearshape", compact: compact) { settings = true }
-                              freePlayMenuButton("Chord Library", systemImage: "pianokeys", compact: compact) { library = true }
-                              freePlayMenuButton("MIDI Library", systemImage: "music.note.list", compact: compact) { musicLibrary = true }
+                              freePlayMenuButton("Settings", systemImage: "gearshape", compact: compact) { navigate(.settings) }
+                              freePlayMenuButton("Chord Library", systemImage: "pianokeys", compact: compact) { navigate(.chords) }
+                              freePlayMenuButton("MIDI Library", systemImage: "music.note.list", compact: compact) { navigate(.midi) }
                               freePlayMenuButton("Stop all notes", systemImage: "stop.fill", compact: compact, destructive: true) { midi.stopAllNotes() }
                           }
                           .buttonStyle(.bordered)
@@ -1719,10 +1649,9 @@ workflows:
                       .padding(compact ? 6 : 10)
                       .frame(maxWidth: .infinity, maxHeight: .infinity)
                   }
-                  .fullScreenCover(isPresented: $library) { chordLibrary }
-                  .fullScreenCover(isPresented: $musicLibrary) { musicLibraryView }
-                  .fullScreenCover(isPresented: $settings) {
-                      NavigationStack {
+              }
+              private var settingsPanel: some View {
+                  NavigationStack {
                           Form {
                               Toggle("Legacy MIDI packet transport (diagnostic)", isOn: Binding(get: { midi.mechanicalLegacyPackets }, set: { midi.stopPlayback(); midi.mechanicalLegacyPackets = $0 }))
                               Section("MIDI connections and diagnostics") {
@@ -1739,6 +1668,8 @@ workflows:
                                   }
                                   if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
                                   Text(midi.inputDiagnostics).font(.caption.monospacedDigit())
+                                  Text("FE indicates Active Sensing, not notes. If note attacks stay at zero during ENSPIRE playback, compare Keyboard Out and Ensemble Out in Yamaha MIDI I/O, then play a physical key to verify input.")
+                                      .font(.caption).foregroundStyle(.secondary)
                                   Button("Reset input counters") { midi.resetInputDiagnostics() }
                                   Picker("MIDI output", selection: Binding(get: { midi.selectedDestination }, set: { midi.selectDestination($0) })) {
                                       Text("Automatic").tag(Optional<MIDIEndpointRef>.none)
@@ -1792,9 +1723,139 @@ workflows:
                                   Text("Red").tag(4)
                                   Text("Teal").tag(5)
                               }
-                          }.navigationTitle("Settings").toolbar { Button("Done") { settings = false } }
+                          }
+                      .navigationTitle("Settings")
+                      .navigationBarTitleDisplayMode(.inline)
+                  }
+              }
+              private func navigate(_ target: WorkspacePage) {
+                  if page != target {
+                      midi.stopPlayback()
+                      if target == .midi {
+                          refreshSongs()
+                          if selectedSong.map({ importedSongs.contains($0) }) != true {
+                              selectedSong = importedSongs.first
+                          }
+                          if let selectedSong { midi.prepareSong(selectedSong) }
+                      }
+                      showScorePlayer = false
+                      page = target
+                  }
+                  withAnimation(.easeInOut(duration: 0.2)) { sidebarVisible = target != .freePlay }
+              }
+              private var workspaceSidebar: some View {
+                  VStack(spacing: 0) {
+                      HStack {
+                          Text("PianoMentor").font(.headline)
+                          Spacer()
+                          Button { withAnimation { sidebarVisible = false } } label: {
+                              Image(systemName: "sidebar.left").padding(8)
+                          }.accessibilityLabel("Hide sidebar")
+                      }.padding(.horizontal, 12).padding(.vertical, 4)
+                       .contentShape(Rectangle())
+                       .gesture(DragGesture(minimumDistance: 24).onEnded { value in
+                           if value.translation.width < -40 { withAnimation { sidebarVisible = false } }
+                       })
+                      LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                          ForEach(WorkspacePage.allCases, id: \.self) { item in
+                              Button { navigate(item) } label: {
+                                  Label(item.rawValue, systemImage: item.symbol)
+                                      .font(.caption).lineLimit(1).minimumScaleFactor(0.65)
+                                      .frame(maxWidth: .infinity, minHeight: 34)
+                              }
+                              .buttonStyle(.bordered)
+                              .tint(page == item ? Color.accentColor : Color.secondary)
+                          }
+                      }.padding(8)
+                      Divider()
+                      switch page {
+                      case .freePlay: Spacer()
+                      case .settings: settingsPanel
+                      case .chords: Form { chordControls }
+                      case .midi: songSidebar
                       }
                   }
+                  .background(Color(uiColor: .systemGroupedBackground))
+              }
+              @ViewBuilder private var workspaceDetail: some View {
+                  switch page {
+                  case .freePlay, .settings: freePlayPanel
+                  case .chords: chordPreview
+                  case .midi:
+                      if showScorePlayer { scorePlayerView } else { songPreview }
+                  }
+              }
+              var body: some View {
+                  GeometryReader { geo in
+                      let wide = geo.size.width >= 700
+                      let panelWidth = min(390, max(260, geo.size.width * 0.34))
+                      ZStack(alignment: .leading) {
+                          HStack(spacing: 0) {
+                              if wide && sidebarVisible {
+                                  workspaceSidebar.frame(width: panelWidth)
+                                  Divider()
+                              }
+                              VStack(spacing: 0) {
+                                  HStack {
+                                      Button { withAnimation { sidebarVisible.toggle() } } label: {
+                                          Image(systemName: "sidebar.left").frame(width: 44, height: 36)
+                                      }.accessibilityLabel(sidebarVisible ? "Hide navigation" : "Show navigation")
+                                       .gesture(DragGesture(minimumDistance: 24).onEnded { value in
+                                           if abs(value.translation.width) > 40 {
+                                               withAnimation { sidebarVisible = value.translation.width > 0 }
+                                           }
+                                       })
+                                      Spacer()
+                                      if page == .chords || page == .midi {
+                                          Text(page.rawValue).font(.headline)
+                                          Spacer()
+                                      }
+                                      if page != .freePlay && page != .settings {
+                                          Button { navigate(.freePlay) } label: { Image(systemName: "house").frame(width: 44, height: 36) }
+                                              .accessibilityLabel("Free Play")
+                                      }
+                                  }.padding(.horizontal, 4)
+                                  workspaceDetail
+                              }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                          }
+                          if !wide && sidebarVisible {
+                              Color.black.opacity(0.15).ignoresSafeArea().onTapGesture { withAnimation { sidebarVisible = false } }
+                              workspaceSidebar.frame(width: min(390, geo.size.width * 0.88))
+                                  .shadow(radius: 8)
+                          }
+                      }
+                  }
+                  .onChange(of: quality) { _, _ in inversion = 0 }
+                      .fileImporter(isPresented: $importingMIDI, allowedContentTypes: [.midi, .folder], allowsMultipleSelection: true) { result in
+                          do {
+                              importError = ""
+                              var failures: [String] = []
+                              for url in try result.get() {
+                                  let access = url.startAccessingSecurityScopedResource()
+                                  defer { if access { url.stopAccessingSecurityScopedResource() } }
+                                  do {
+                                      let values = try url.resourceValues(forKeys: [.isDirectoryKey])
+                                      if values.isDirectory == true {
+                                          guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
+                                              throw NSError(domain: "PianoMentor", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot open MIDI folder"])
+                                          }
+                                          for case let file as URL in entries {
+                                              guard ["mid", "midi"].contains(file.pathExtension.lowercased()),
+                                                    (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                                              do { try importSong(file) }
+                                              catch { failures.append(file.lastPathComponent + ": " + error.localizedDescription) }
+                                          }
+                                      } else { try importSong(url) }
+                                  } catch { failures.append(url.lastPathComponent + ": " + error.localizedDescription) }
+                              }
+                              refreshSongs()
+                              if selectedSong == nil, let first = importedSongs.first {
+                                  selectedSong = first
+                                  midi.prepareSong(first)
+                              }
+                              importError = failures.joined(separator: "\n")
+                          } catch { importError = error.localizedDescription }
+                      }
                   .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
                   .tint([Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))])
                   .onDisappear { midi.stopPlayback() }
