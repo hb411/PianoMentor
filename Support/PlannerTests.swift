@@ -1,0 +1,112 @@
+import Foundation
+#if canImport(AudioToolbox)
+import AudioToolbox
+#endif
+
+@main struct PlannerTests {
+    static func main() {
+        typealias Note = MechanicalPlanner.Note
+        typealias Pedal = MechanicalPlanner.Pedal
+        func note(_ start: Double, _ end: Double, _ pitch: UInt8, _ channel: UInt8 = 0) -> Note {
+            Note(start: start, end: end, pitch: pitch, velocity: 90, channel: channel)
+        }
+        func plan(_ notes: [Note], _ pedals: [Pedal] = [], speed: Double = 1, includePedal: Bool = true) -> MechanicalPlanner.Plan {
+            MechanicalPlanner.build(notes: notes, pedals: pedals, speed: speed, minimumHold: 0.35,
+                                    releaseGap: 0.045, fixedVelocity: false, includePedal: includePedal)
+        }
+        func close(_ a: Double, _ b: Double) { precondition(abs(a-b) < 0.000001, "\(a) vs \(b)") }
+        let short = plan([note(0, 0.08, 60), note(0.15, 0.23, 64)])
+        precondition(short.events.filter { $0.3 == 0x90 }.count == 2)
+        close(short.events.first { $0.3 == 0x80 && $0.1 == 60 }!.0, 0.35)
+        precondition(short.extended == 2)
+        let overlap = plan([note(0, 0.8, 60), note(0.25, 0.5, 60, 1)])
+        close(overlap.events[1].0, 0.205)
+        precondition(overlap.events[1].3 == 0x80 && overlap.events[2].3 == 0x90)
+        precondition(overlap.shortened == 1 && overlap.constrained == 1)
+        let unison = plan([note(0, 0.5, 60), note(0, 0.7, 60, 1), note(0, 0.25, 64)])
+        precondition(unison.coalesced == 1 && unison.events.filter { $0.3 == 0x90 }.count == 2)
+        close(unison.events.last!.0, 0.7)
+        let dense = plan([note(0, 0.1, 60), note(0.012, 0.1, 60)])
+        close(dense.events[1].0, 0.008)
+        let pedal = [Pedal(time: 0, value: 127, channel: 0), Pedal(time: 0.1, value: 127, channel: 1), Pedal(time: 0.2, value: 0, channel: 0), Pedal(time: 0.3, value: 0, channel: 1)]
+        let p = plan([note(0, 1, 48)], pedal).events.filter { $0.3 == 0xB0 }
+        precondition(p.count == 2 && p[0].2 == 127 && p[1].2 == 0)
+        close(p[1].0, 0.3)
+        precondition(plan([note(0, 1, 48)], pedal, includePedal: false).events.allSatisfy { $0.3 != 0xB0 })
+        let slow = plan([note(0.5, 1, 48)], speed: 0.5)
+        close(slow.events[0].0, 1); close(slow.events[1].0, 2)
+        let recording = MIDIRecording.encode([
+            .init(seconds: 0, status: 0x90, data1: 60, data2: 90),
+            .init(seconds: 0.25, status: 0x80, data1: 60, data2: 0),
+            .init(seconds: 0.5, status: 0x91, data1: 64, data2: 75)
+        ])
+        precondition(Array(recording.prefix(14)) == [0x4D,0x54,0x68,0x64,0,0,0,6,0,0,0,1,1,0xF4])
+        // VLQ 250 ms = 0x81, 0x7A; the final held note is released before EOT.
+        precondition(recording.range(of: Data([0x81,0x7A,0x80,60,0])) != nil)
+        precondition(recording.suffix(8) == Data([0,0x81,64,0,0,0xFF,0x2F,0]))
+        #if canImport(AudioToolbox)
+        if CommandLine.arguments.count > 1 { verifyBundledBach(CommandLine.arguments[1]) }
+        #endif
+        print("MIDI recording export tests passed")
+        print("Mechanical planner tests passed: short notes, repeated pitch, unison, fast repetition, sustain and tempo")
+    }
+    #if canImport(AudioToolbox)
+    static func verifyBundledBach(_ path: String) {
+        var sequence: MusicSequence?
+        precondition(NewMusicSequence(&sequence) == noErr)
+        guard let sequence else { fatalError("Cannot create sequence") }
+        defer { DisposeMusicSequence(sequence) }
+        precondition(MusicSequenceFileLoad(sequence, URL(fileURLWithPath: path) as CFURL, .midiType, []) == noErr)
+        var count: UInt32 = 0
+        precondition(MusicSequenceGetTrackCount(sequence, &count) == noErr)
+        var notes: [MechanicalPlanner.Note] = []
+        for index in 0..<count {
+            var track: MusicTrack?
+            precondition(MusicSequenceGetIndTrack(sequence, index, &track) == noErr)
+            guard let track else { fatalError("Missing track") }
+            var iterator: MusicEventIterator?
+            precondition(NewMusicEventIterator(track, &iterator) == noErr)
+            guard let iterator else { fatalError("Missing iterator") }
+            defer { DisposeMusicEventIterator(iterator) }
+            var hasEvent: DarwinBoolean = false
+            MusicEventIteratorHasCurrentEvent(iterator, &hasEvent)
+            while hasEvent.boolValue {
+                var beat: MusicTimeStamp = 0
+                var type: MusicEventType = 0
+                var data: UnsafeRawPointer?
+                var size: UInt32 = 0
+                MusicEventIteratorGetEventInfo(iterator, &beat, &type, &data, &size)
+                if type == kMusicEventType_MIDINoteMessage, let data, size >= UInt32(MemoryLayout<MIDINoteMessage>.size) {
+                    let n = data.load(as: MIDINoteMessage.self)
+                    var start = 0.0, end = 0.0
+                    precondition(MusicSequenceGetSecondsForBeats(sequence, beat, &start) == noErr)
+                    precondition(MusicSequenceGetSecondsForBeats(sequence, beat + Double(n.duration), &end) == noErr)
+                    if n.velocity > 0 && end > start { notes.append(.init(start: start, end: end, pitch: n.note, velocity: n.velocity, channel: n.channel)) }
+                }
+                MusicEventIteratorNextEvent(iterator)
+                MusicEventIteratorHasCurrentEvent(iterator, &hasEvent)
+            }
+        }
+        // Independent SMF inspection established these counts in the original file.
+        print("Bach AudioToolbox import: \(notes.count) attacks / \(Set(notes.map { $0.pitch }).count) pitches")
+        precondition(notes.count == 549 && Set(notes.map { $0.pitch }).count == 32, "AudioToolbox import dropped Bach notes")
+        let plan = MechanicalPlanner.build(notes: notes, pedals: [], speed: 1, minimumHold: 0.35, releaseGap: 0.045, fixedVelocity: false, includePedal: true)
+        var held: Set<UInt8> = []
+        var previousRelease: [UInt8: Double] = [:]
+        var attacks = 0
+        for event in plan.events {
+            if event.3 == 0x90 {
+                precondition(held.insert(event.1).inserted, "Overlapping physical key")
+                if let release = previousRelease[event.1] { precondition(event.0 > release) }
+                attacks += 1
+            } else if event.3 == 0x80 {
+                precondition(held.remove(event.1) != nil)
+                previousRelease[event.1] = event.0
+            }
+        }
+        precondition(attacks == 549 && held.isEmpty)
+        print("Bach acoustic planner: all 549 attacks and releases validated")
+    }
+    #endif
+
+}

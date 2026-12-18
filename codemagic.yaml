@@ -3,16 +3,6 @@ workflows:
     name: PianoMentor V1 Hardware Test
     instance_type: mac_mini_m2
     max_build_duration: 60
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: development/polyphonic-midi
-          include: true
-          source: true
-        - pattern: development/feature-completion
-          include: true
-          source: true
     integrations:
       app_store_connect: PianoMentor Codemagic 3
     environment:
@@ -34,6 +24,7 @@ workflows:
         script: |
           set -e
           mkdir -p PianoMentor
+          cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift PianoMentor/
           cat > project.yml <<'YAML'
           name: PianoMentor
           options:
@@ -175,11 +166,63 @@ workflows:
                   inputAttacks = 0; inputReleases = 0; inputResets = 0
                   inputRepeatedAttacks = 0; inputUnmatchedReleases = 0
                   inputChannels.removeAll()
+                  receivedBySource.removeAll()
+                  inputLastPublish = 0
+                  sourceActivity = ""
                   inputDiagnostics = "No note messages received"
               }
               @Published var lastNote: Int? = nil
               @Published var lastVelocity: Int = 0
               @Published var sources: [String] = []
+              @Published private(set) var sourceIDs: [MIDIEndpointRef] = []
+              @Published private(set) var selectedSource: MIDIEndpointRef?
+              @Published private(set) var sourceActivity = ""
+              private var receivedBySource: [UInt32: Int] = [:]
+              private var inputLastPublish = 0.0
+              @Published private(set) var isRecordingInput = false
+              @Published private(set) var recordingStatus = ""
+              private var recordingOrigin: Double?
+              private var recordingEvents: [MIDIRecording.Event] = []
+              func selectSource(_ endpoint: MIDIEndpointRef?) {
+                  guard !isRecordingInput else { return }
+                  selectedSource = endpoint
+                  held = held.filter { endpoint == nil || UInt32($0.key >> 16) == endpoint }
+                  activeNotes = Set(held.values)
+                  lastNote = activeNotes.max()
+              }
+              func startInputRecording() {
+                  guard !isRecordingInput else { return }
+                  stopPlayback()
+                  recordingOrigin = nil
+                  recordingEvents.removeAll()
+                  isRecordingInput = true
+                  recordingStatus = "Waiting for incoming MIDI notes…"
+              }
+              func saveInputRecording() {
+                  guard isRecordingInput else { return }
+                  isRecordingInput = false
+                  guard recordingEvents.contains(where: { $0.status & 0xF0 == 0x90 && $0.data2 > 0 }) else {
+                      recordingStatus = "No note attacks received; check the ENSPIRE MIDI output setting."
+                      recordingEvents.removeAll()
+                      return
+                  }
+                  do {
+                      let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MIDI Library", isDirectory: true)
+                      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                      let formatter = DateFormatter()
+                      formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
+                      let title = "MIDI recording " + formatter.string(from: Date()) + " " + String(UUID().uuidString.prefix(6))
+                      let url = folder.appendingPathComponent(title).appendingPathExtension("mid")
+                      let capturedLength = ProcessInfo.processInfo.systemUptime - (recordingOrigin ?? ProcessInfo.processInfo.systemUptime)
+                      try MIDIRecording.encode(recordingEvents, endTime: capturedLength).write(to: url, options: .atomic)
+                      recordingStatus = "Saved: " + url.lastPathComponent
+                      recordingEvents.removeAll()
+                      if let selectedSource, !sourceIDs.contains(selectedSource) { self.selectedSource = nil }
+                  } catch {
+                      recordingStatus = "Could not save: " + error.localizedDescription
+                      isRecordingInput = true  // allow another save attempt without losing the recording
+                  }
+              }
               @Published var destinations: [String] = []
               @Published var status = "Looking for MIDI…"
 
@@ -248,6 +291,12 @@ workflows:
                   for i in 0..<MIDIGetNumberOfDestinations() { d.append(name(MIDIGetDestination(i))) }
                   DispatchQueue.main.async {
                       self.sources = s; self.destinations = d
+                      self.sourceIDs = (0..<MIDIGetNumberOfSources()).map { MIDIGetSource($0) }
+                      if let selectedSource = self.selectedSource, !currentSources.contains(selectedSource) {
+                          if self.isRecordingInput { self.recordingStatus = "Recording source disconnected; save the captured performance." }
+                          else { self.selectedSource = nil }
+                      }
+                      self.receivedBySource = self.receivedBySource.filter { currentSources.contains($0.key) }
                       if self.inputPackets == 0 { self.inputDiagnostics = "No incoming packets yet · " + connectionResults.joined(separator: " · ") }
                       self.held = self.held.filter { currentSources.contains(UInt32($0.key >> 16)) }
                       self.activeNotes = Set(self.held.values)
@@ -271,6 +320,7 @@ workflows:
               }
 
               private func handle(_ packetList: UnsafePointer<MIDIPacketList>, source: UInt32) {
+                  let receivedAt = ProcessInfo.processInfo.systemUptime
                   var events: [(UInt64, Int, Int, Bool)] = []
                   guard let packetOffset = MemoryLayout<MIDIPacketList>.offset(of: \.packet),
                         let dataOffset = MemoryLayout<MIDIPacket>.offset(of: \.data) else { return }
@@ -307,6 +357,8 @@ workflows:
                           let note = Int(state.pending[0])
                           let velocity = Int(state.pending[1])
                           events.append((key | UInt64(note), note, velocity, kind == 0x90 && velocity > 0))
+                      } else if kind == 0xB0 && state.pending[0] == 64 {
+                          events.append((key, -2, Int(state.pending[1]), false))
                       } else if kind == 0xB0 && (state.pending[0] == 120 || state.pending[0] == 123) {
                           events.append((key, -1, 0, false))
                       }
@@ -322,9 +374,22 @@ workflows:
                       guard self.connectedSources.contains(source) else { return }
                       self.inputPackets += packetCount
                       self.inputBytes += receivedBytes
+                      self.receivedBySource[source, default: 0] += packetCount
+                      let selected = self.selectedSource == nil || self.selectedSource == source
                       for (key, note, velocity, on) in receivedEvents {
                           guard self.connectedSources.contains(UInt32(key >> 16)) else { continue }
-                          self.inputChannels.insert(Int((key >> 8) & 0x0F) + 1)
+                          let channel = UInt8((key >> 8) & 0x0F)
+                          self.inputChannels.insert(Int(channel) + 1)
+                          guard selected else { continue }
+                          if self.isRecordingInput, note >= 0 || note == -2 || note == -1 {
+                              if self.recordingOrigin == nil { self.recordingOrigin = receivedAt }
+                              let seconds = max(0, receivedAt - (self.recordingOrigin ?? receivedAt))
+                              let status: UInt8 = note < 0 ? 0xB0 : (on ? 0x90 : 0x80)
+                              let data1: UInt8 = note == -2 ? 64 : (note == -1 ? 123 : UInt8(note))
+                              self.recordingEvents.append(.init(seconds: seconds, status: status | channel, data1: data1, data2: UInt8(velocity)))
+                              self.recordingStatus = "Recording · \(self.recordingEvents.count) MIDI events"
+                          }
+                          if note == -2 { continue }
                           if note == -1 {
                               self.inputResets += 1
                               self.held = self.held.filter { ($0.key >> 8) != (key >> 8) }
@@ -343,7 +408,15 @@ workflows:
                       if let last = self.lastNote, !self.activeNotes.contains(last) {
                           self.lastNote = self.activeNotes.max()
                       }
-                      if !receivedEvents.isEmpty { self.status = "MIDI input · \(self.activeNotes.count) held" }
+                      if selected && !receivedEvents.isEmpty { self.status = "MIDI input · \(self.activeNotes.count) held" }
+                      // Keep the latest raw packet visible but avoid expensive endpoint-name
+                      // queries during every playback feedback callback.
+                      if receivedAt - self.inputLastPublish >= 0.25 || self.activeNotes.isEmpty {
+                          self.inputLastPublish = receivedAt
+                          self.sourceActivity = self.sourceIDs.map { endpoint in
+                              self.name(endpoint) + ": \(self.receivedBySource[endpoint, default: 0]) packets"
+                          }.joined(separator: " · ")
+                      }
                       let channels = self.inputChannels.sorted().map { String($0) }.joined(separator: ", ")
                       self.inputDiagnostics = "Input: \(self.inputPackets) packets · \(self.inputBytes) bytes · \(self.inputAttacks) attacks · \(self.inputReleases) releases · \(self.inputResets) resets · repeated \(self.inputRepeatedAttacks) · unmatched off \(self.inputUnmatchedReleases) · channels \(channels) · source \(self.name(source)) · raw \(preview)"
                   }
@@ -445,6 +518,8 @@ workflows:
               @Published var songTempo = 1.0
               @Published var mechanicalChannelMode = true
               @Published var mechanicalMinimumHold = true
+              @Published var mechanicalHoldSeconds = 0.35
+              @Published var mechanicalSustain = true
               @Published var mechanicalVelocityTest = false
               @Published var mechanicalDurationTest = false
               @Published private(set) var songDiagnostics = ""
@@ -487,6 +562,8 @@ workflows:
                   MusicSequenceGetTrackCount(sequence, &count)
                   var events: [(Double, UInt8, UInt8, UInt8)] = []
                   var notation: [Double: [Int: Double]] = [:]
+                  var noteSpans: [MechanicalPlanner.Note] = []
+                  var pedalEvents: [MechanicalPlanner.Pedal] = []
                   var shortestDuration = Double.infinity
                   var longestDuration = 0.0
                   for index in 0..<count {
@@ -513,6 +590,7 @@ workflows:
                                   longestDuration = max(longestDuration, end - start)
                                   let pitch = Int(n.note)
                                   notation[start, default: [:]][pitch] = max(notation[start]?[pitch] ?? 0, Double(n.duration))
+                                  noteSpans.append(.init(start: start, end: end, pitch: n.note, velocity: n.velocity, channel: n.channel))
                                   events.append((start, n.note, n.velocity, (0x90 | n.channel)))
                                   events.append((end, n.note, 0, (0x80 | n.channel)))
                               }
@@ -522,6 +600,7 @@ workflows:
                               var seconds: Float64 = 0
                               if message.status & 0xF0 == 0xB0, message.status & 0x0F != 9, message.data1 == 64,
                                  MusicSequenceGetSecondsForBeats(sequence, beat, &seconds) == noErr, seconds.isFinite, seconds >= 0 {
+                                  pedalEvents.append(.init(time: seconds, value: min(message.data2, 127), channel: message.status & 0x0F))
                                   events.append((seconds, 64, min(message.data2, 127), message.status))
                               }
                           }
@@ -547,7 +626,7 @@ workflows:
                   }.map { $0.element }
                   let attacks = events.filter { $0.3 & 0xF0 == 0x90 }
                   let sourceChannels = Set(attacks.map { Int($0.3 & 0x0F) + 1 }).sorted()
-                  let expectedAttacks = attacks.count
+                  var expectedAttacks = attacks.count
                   let distinctPitches = Set(attacks.map { $0.1 }).count
                   let velocities = attacks.map { Int($0.2) }
                   let flatten = !local && mechanicalChannelMode
@@ -564,40 +643,18 @@ workflows:
                   let velocityTest = !local && mechanicalVelocityTest
                   if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
                   var timeline = events.map { ($0.0 / speed, $0.1, velocityTest && $0.3 & 0xF0 == 0x90 ? UInt8(75) : $0.2, $0.3) }
-                  if !local && mechanicalMinimumHold {
-                      // Extend short mechanical gates without crossing the next attack of the same key.
-                      // This is a selectable hardware compatibility mode, not a change to local audio.
-                      var nextAttack: [UInt16: Double] = [:]
-                      var releaseLimit: [Int: Double] = [:]
-                      for i in timeline.indices.reversed() {
-                          let event = timeline[i]
-                          let key = UInt16(event.3 & 0x0F) << 8 | UInt16(event.1)
-                          if event.3 & 0xF0 == 0x90 { nextAttack[key] = event.0 }
-                          else if event.3 & 0xF0 == 0x80 { releaseLimit[i] = nextAttack[key] ?? .infinity }
-                      }
-                      var starts: [UInt16: [Double]] = [:]
-                      var extended = 0
-                      for i in timeline.indices {
-                          let event = timeline[i]
-                          let key = UInt16(event.3 & 0x0F) << 8 | UInt16(event.1)
-                          if event.3 & 0xF0 == 0x90 { starts[key, default: []].append(event.0) }
-                          else if event.3 & 0xF0 == 0x80, var queue = starts[key], !queue.isEmpty {
-                              let start = queue.removeFirst()
-                              starts[key] = queue
-                              let end = max(event.0, min(start + 0.100, releaseLimit[i] ?? .infinity))
-                              if end > event.0 {
-                                  timeline[i].0 = end
-                                  extended += 1
-                              }
-                          }
-                      }
-                      timeline = timeline.enumerated().sorted { lhs, rhs in
-                          if lhs.element.0 != rhs.element.0 { return lhs.element.0 < rhs.element.0 }
-                          let lp = eventPriority(lhs.element.3), rp = eventPriority(rhs.element.3)
-                          return lp == rp ? lhs.offset < rhs.offset : lp < rp
-                      }.map { $0.element }
-                      songDiagnostics += " · mechanical 100 ms gate: \(extended) extended releases"
+                  if flatten {
+                      let plan = MechanicalPlanner.build(notes: noteSpans, pedals: pedalEvents, speed: speed,
+                          minimumHold: mechanicalMinimumHold ? mechanicalHoldSeconds : 0,
+                          releaseGap: mechanicalMinimumHold ? 0.045 : 0,
+                          fixedVelocity: velocityTest, includePedal: mechanicalSustain)
+                      timeline = plan.events
+                      expectedAttacks = timeline.filter { $0.3 == 0x90 }.count
+                      songDiagnostics += " · acoustic gates: \(expectedAttacks) attacks · \(plan.extended) extended, \(plan.shortened) shortened, \(plan.coalesced) merged, \(plan.constrained) fast repeats"
+                  } else if !local && !mechanicalSustain {
+                      timeline.removeAll { $0.3 & 0xF0 == 0xB0 }
                   }
+                  guard !timeline.isEmpty else { status = "No playable MIDI events"; return }
                   if !local && mechanicalDurationTest {
                       // Run imported pitches through the exact hardware-proven probe scheduler.
                       // This deliberately isolates channel, velocity, pedal and absolute-time scheduling.
@@ -625,7 +682,12 @@ workflows:
                   }
                   var cursor = -1
                   playbackUsesLocal = local
-                  if !local { playbackDestination = dest }
+                  if !local {
+                      playbackDestination = dest
+                      if flatten {
+                          self.send(status: 0xB0, note: 64, velocity: 0, to: dest)
+                      }
+                  }
                   let generation = playbackGeneration
                   let origin = ProcessInfo.processInfo.systemUptime
                   let displayDelay = local ? 0 : max(0, self.visualDelay)
@@ -923,6 +985,7 @@ workflows:
                   try data.write(to: target, options: .atomic)
               }
               @State private var songSearch = ""
+              @AppStorage("scoreZoom") private var scoreZoom = 1.0
               @AppStorage("favoriteMIDIFiles") private var favoriteMIDIFiles = "[]"
               @State private var favoritesOnly = false
               private var favoriteNames: Set<String> {
@@ -945,7 +1008,28 @@ workflows:
                           Text(midi.localAudio ? "Playback: internal piano" : "Playback: selected external MIDI device")
                               .font(.caption).foregroundStyle(.secondary)
                           Toggle("Acoustic piano routing (MIDI channel 1)", isOn: $midi.mechanicalChannelMode)
-                          Toggle("Mechanical minimum note hold (100 ms)", isOn: $midi.mechanicalMinimumHold)
+                              .disabled(midi.isPlaying || midi.localAudio)
+                          Toggle("Mechanical key recovery", isOn: $midi.mechanicalMinimumHold)
+                              .disabled(midi.isPlaying || midi.localAudio || !midi.mechanicalChannelMode)
+                          if midi.mechanicalMinimumHold && midi.mechanicalChannelMode && !midi.localAudio {
+                              HStack {
+                                  Text("Minimum hold: \(Int(midi.mechanicalHoldSeconds * 1000)) ms")
+                                  Slider(value: $midi.mechanicalHoldSeconds, in: 0.10...0.70, step: 0.05)
+                              }.disabled(midi.isPlaying)
+                              Text("Repeated keys get a brief release before their next attack. Slow the tempo if fast repetition is constrained.")
+                                  .font(.caption).foregroundStyle(.secondary)
+                          }
+                          Toggle("Transmit sustain pedal", isOn: $midi.mechanicalSustain)
+                              .disabled(midi.isPlaying || midi.localAudio)
+                          Toggle("Legacy MIDI packet transport", isOn: $midi.mechanicalLegacyPackets)
+                              .disabled(midi.isPlaying || midi.localAudio)
+                          Button(midi.isRecordingInput ? "Save incoming performance" : "Record incoming performance") {
+                              if midi.isRecordingInput { midi.saveInputRecording(); refreshSongs() }
+                              else { midi.startInputRecording() }
+                          }
+                          if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
+                          Text("Play a song on your connected piano while recording. Only transmitted MIDI events can be captured.")
+                              .font(.caption).foregroundStyle(.secondary)
                           Toggle("Mechanical diagnostic: serialized song attacks", isOn: $midi.mechanicalDurationTest)
                               .disabled(midi.isPlaying || midi.localAudio)
                           Toggle("Mechanical diagnostic: fixed velocity 75", isOn: $midi.mechanicalVelocityTest)
@@ -980,6 +1064,10 @@ workflows:
                               .font(.title2.bold()).lineLimit(1).frame(height: 32)
                           Text(midi.playbackNotes.sorted().map { noteName($0) }.joined(separator: " – "))
                               .font(.headline).monospacedDigit().lineLimit(1).frame(height: 26)
+                          HStack {
+                              Text("Score zoom")
+                              Slider(value: $scoreZoom, in: 0.75...2.0, step: 0.25)
+                          }
                           VStack(spacing: 8) {
                               SongCursorStaff(groups: midi.scoreGroups, durations: midi.scoreDurations, position: midi.scorePosition)
                                   .id(midi.songDisplayID).frame(maxWidth: .infinity).frame(height: 300)
@@ -1103,7 +1191,8 @@ workflows:
                   }
               }
               var body: some View {
-                  VStack(spacing: 22) {
+                  ScrollView {
+                  VStack(spacing: 12) {
                       HStack {
                           VStack(alignment: .leading) {
                               Text("PianoMentor").font(.largeTitle.bold())
@@ -1114,7 +1203,6 @@ workflows:
                       }
                       .padding(.horizontal)
 
-                      Spacer()
                       let shownNotes = midi.activeNotes.union(midi.heldTouchNotes).union(midi.playbackNotes)
                       Text(chordName(shownNotes) ?? " ")
                           .font(.title.bold())
@@ -1141,7 +1229,7 @@ workflows:
                               .font(.title2.bold()).frame(maxWidth: 420).padding()
                       }.buttonStyle(.borderedProminent)
 
-                      HStack {
+                      LazyVGrid(columns: [GridItem(.adaptive(minimum: 135))], spacing: 8) {
                           Button("Settings") { settings = true }
                           Button("Chord Library") { library = true }
                           Button("MIDI Library") { musicLibrary = true }
@@ -1162,7 +1250,18 @@ workflows:
                       HStack(spacing: 28) {
                           VStack(alignment: .leading) {
                               Text("INPUT").font(.caption.bold()).foregroundStyle(.secondary)
-                              Text(midi.sources.isEmpty ? "None" : midi.sources.joined(separator: ", "))
+                              Picker("MIDI input", selection: Binding(get: { midi.selectedSource }, set: { midi.selectSource($0) })) {
+                                  Text("All connected sources").tag(Optional<MIDIEndpointRef>.none)
+                                  ForEach(Array(midi.sourceIDs.enumerated()), id: \.element) { index, endpoint in
+                                      Text(index < midi.sources.count ? midi.sources[index] : "MIDI source").tag(Optional(endpoint))
+                                  }
+                              }.disabled(midi.isRecordingInput)
+                              if midi.sourceIDs.isEmpty { Text("No MIDI input detected").font(.caption2) }
+                              if !midi.sourceActivity.isEmpty { Text(midi.sourceActivity).font(.caption2) }
+                              Button(midi.isRecordingInput ? "Save MIDI recording" : "Record incoming MIDI") {
+                                  if midi.isRecordingInput { midi.saveInputRecording() } else { midi.startInputRecording() }
+                              }
+                              if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption2) }
                               Text(midi.inputDiagnostics).font(.caption2).monospacedDigit()
                               Button("Reset input counters") { midi.resetInputDiagnostics() }
                           }
@@ -1179,6 +1278,8 @@ workflows:
                       }.font(.footnote).padding(.bottom)
                   }
                   .padding()
+                  }
+                  .scrollDisabled(!midi.heldTouchNotes.isEmpty)
                   .sheet(isPresented: $library) { chordLibrary }
                   .sheet(isPresented: $musicLibrary) { musicLibraryView }
                   .sheet(isPresented: $settings) {
@@ -1372,20 +1473,21 @@ workflows:
               let groups: [[Int]]
               let durations: [[Double]]
               let position: Int
-              private let pageSize = 8
-              private var windowStart: Int {
-                  // Keep columns stationary until the cursor crosses a page boundary.
-                  max(0, position) / pageSize * pageSize
-              }
+              @AppStorage("scoreZoom") private var zoom = 1.0
               private func degree(_ note: Int) -> Int {
                   (note / 12 - 1) * 7 + [0,0,1,1,2,3,3,4,4,5,5,6][note % 12]
               }
               var body: some View {
                   Canvas { context, size in
-                      let start = windowStart
-                      let width = max(1, (size.width - 44) / CGFloat(pageSize))
-                      let spacing = max(0.5, min(10, size.height / 64))
-                      func y(_ d: Int) -> CGFloat { size.height / 2 + CGFloat(28 - d) * spacing }
+                      let pageSize = max(2, min(12, Int(max(1, size.width - 64) / (75 * CGFloat(max(0.75, zoom))))))
+                      let start = max(0, position) / pageSize * pageSize
+                      let visible = groups.dropFirst(start).prefix(pageSize).flatMap { $0 }.filter { (21...108).contains($0) }
+                      let low = min(18, visible.map { degree($0) }.min() ?? 18)
+                      let high = max(38, visible.map { degree($0) }.max() ?? 38)
+                      let spacing = max(1, min(14, size.height / CGFloat(high - low + 10), (size.width - 58) / CGFloat(pageSize * 6)))
+                      let margin = min(62, max(36, spacing * 4))
+                      let width = max(1, (size.width - margin) / CGFloat(pageSize))
+                      func y(_ d: Int) -> CGFloat { size.height / 2 + (CGFloat(high + low) / 2 - CGFloat(d)) * spacing }
                       func line(_ x1: CGFloat, _ x2: CGFloat, _ d: Int) {
                           var p = Path()
                           p.move(to: CGPoint(x: x1, y: y(d)))
@@ -1393,21 +1495,21 @@ workflows:
                           context.stroke(p, with: .foreground, lineWidth: 0.8)
                       }
                       if position >= start && position < groups.count && position - start < pageSize {
-                          let x = 44 + CGFloat(position - start) * width
+                          let x = margin + CGFloat(position - start) * width
                           context.fill(Path(CGRect(x: x, y: 0, width: width, height: size.height)), with: .color(.blue.opacity(0.18)))
                       }
                       for d in [18,20,22,24,26,30,32,34,36,38] { line(0, size.width, d) }
                       context.draw(Text("𝄞").font(.system(size: spacing * 8)), at: CGPoint(x: 18, y: y(32)))
                       context.draw(Text("𝄢").font(.system(size: spacing * 6.5)), at: CGPoint(x: 18, y: y(24)))
                       for (column, group) in groups.dropFirst(start).prefix(pageSize).enumerated() {
-                          let x = 44 + (CGFloat(column) + 0.5) * width
+                          let x = margin + (CGFloat(column) + 0.5) * width
                           for (noteIndex, note) in group.enumerated() where (21...108).contains(note) {
                               let d = degree(note)
                               let half = spacing * 1.6
                               if d == 28 { line(x-half, x+half, 28) }
                               if d <= 16 { for ledger in stride(from: 16, through: d, by: -2) { line(x-half, x+half, ledger) } }
                               if d >= 40 { for ledger in stride(from: 40, through: d, by: 2) { line(x-half, x+half, ledger) } }
-                              let rect = CGRect(x: x-spacing, y: y(d)-spacing*0.7, width: spacing*2, height: spacing*1.4)
+                              let rect = CGRect(x: x-spacing*1.2, y: y(d)-spacing*0.85, width: spacing*2.4, height: spacing*1.7)
                               let groupIndex = start + column
                               let beats = durations.indices.contains(groupIndex) && durations[groupIndex].indices.contains(noteIndex) ? durations[groupIndex][noteIndex] : 1
                               let values = [4.0, 2.0, 1.0, 0.5, 0.25, 0.125]
@@ -1415,7 +1517,7 @@ workflows:
                               if rhythm <= 1 { context.stroke(Path(ellipseIn: rect), with: .foreground, lineWidth: 1.2) }
                               else { context.fill(Path(ellipseIn: rect), with: .foreground) }
                               if rhythm > 0 {
-                                  let stemX = x + spacing
+                                  let stemX = x + spacing * 1.2
                                   let tip = y(d) - spacing * 6
                                   var stem = Path()
                                   stem.move(to: CGPoint(x: stemX, y: y(d)))
@@ -1437,7 +1539,7 @@ workflows:
                           }
                       }
                   }
-                  .accessibilityLabel("MIDI pitch preview, onset \\(max(0, position + 1)) of \\(groups.count)")
+                  .accessibilityLabel("MIDI pitch preview, onset \(max(0, position + 1)) of \(groups.count)")
               }
           }
 
@@ -1492,7 +1594,7 @@ workflows:
                       let visible = groups.flatMap { $0.map(\.note) }
                       let low = min(18, visible.map { step($0) }.min() ?? 18)
                       let high = max(38, visible.map { step($0) }.max() ?? 38)
-                      let spacing = max(0.5, min(12, size.height / CGFloat(high - low + 8), (size.width - 58) / 24))
+                      let spacing = max(0.5, min(15, size.height / CGFloat(high - low + 7), (size.width - 58) / (liveMode ? 12 : 24)))
                       func y(_ degree: Int) -> CGFloat {
                           size.height / 2 + (CGFloat(high + low) / 2 - CGFloat(degree)) * spacing
                       }
@@ -1649,6 +1751,11 @@ workflows:
                   assert offset <= len(data), f"Truncated MIDI track: {p}"
               print("Validated MIDI:", p, tracks, "tracks")
           PY
+      - name: Run MIDI regression tests
+        script: |
+          set -e
+          swiftc Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/PlannerTests.swift -o /tmp/pianomentor-regression
+          /tmp/pianomentor-regression "PianoMentor/Bach - Prelude in C BWV 846.mid"
       - name: Generate original offline instrument bank
         script: |
           set -e
@@ -1776,3 +1883,4 @@ workflows:
         auth: integration
         submit_to_testflight: true
         submit_to_app_store: false
+
