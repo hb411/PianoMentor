@@ -35,6 +35,15 @@ import AudioToolbox
         precondition(plan([note(0, 1, 48)], pedal, includePedal: false).events.allSatisfy { $0.3 != 0xB0 })
         let slow = plan([note(0.5, 1, 48)], speed: 0.5)
         close(slow.events[0].0, 1); close(slow.events[1].0, 2)
+        let bars = ScoreTiming.measureStarts(meters: [.init(beat: 0, numerator: 4, denominator: 4), .init(beat: 8, numerator: 6, denominator: 8)], through: 14)
+        precondition(bars == [0,4,8,11,14])
+        let assisted = ScoreTiming.assistedPedal(boundaries: [0,4,8], end: 12, speed: 1)
+        precondition(assisted.count == 6 && assisted.first?.value == 127 && assisted.last?.value == 0)
+        close(assisted[0].time, 0.1); close(assisted[1].time, 3.9)
+        close(ScoreTiming.consume(remaining: 1, elapsed: 0.25, rate: ScoreTiming.rate(tempo: 2, reference: 1)), 0.5)
+        close(ScoreTiming.consume(remaining: 0.1, elapsed: 0.2, rate: 1), 0)
+        let limits = ScoreTiming.physicalLimits(events: overlap.events, hold: 0.35, gap: 0.045)
+        close(limits[1]!, 0.205); close(limits[2]!, 0.045); close(limits[3]!, 0.35)
         let recording = MIDIRecording.encode([
             .init(seconds: 0, status: 0x90, data1: 60, data2: 90),
             .init(seconds: 0.25, status: 0x80, data1: 60, data2: 0),
@@ -52,6 +61,8 @@ import AudioToolbox
     }
     #if canImport(AudioToolbox)
     static func verifyBundledBach(_ path: String) {
+        let data = try! Data(contentsOf: URL(fileURLWithPath: path))
+        precondition(ScoreTiming.meters(in: data) == [.init(beat: 0, numerator: 4, denominator: 4)])
         var sequence: MusicSequence?
         precondition(NewMusicSequence(&sequence) == noErr)
         guard let sequence else { fatalError("Cannot create sequence") }
