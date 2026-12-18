@@ -142,6 +142,152 @@ workflows:
           }
           SWIFT
 
+          cat > PianoMentor/ImportedMIDI.swift <<'SWIFT'
+          import Foundation
+          import AudioToolbox
+          
+          // Shared reader used by import validation, score display, playback and regression tests.
+          struct ImportedMIDI {
+              struct Note {
+                  let span: MechanicalPlanner.Note
+                  let beat: Double
+                  let duration: Double
+                  let track: UInt32
+              }
+              struct Anchor {
+                  let beat: Double
+                  let seconds: Double
+              }
+              let notes: [Note]
+              let pedals: [MechanicalPlanner.Pedal]
+              let meters: [ScoreTiming.Meter]
+              let anchors: [Anchor]
+              let lastBeat: Double
+              var trackCount: Int { Set(notes.map { $0.track }).count }
+              private static func fail(_ message: String) -> NSError {
+                  NSError(domain: "PianoMentor MIDI", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+              }
+              static func read(_ url: URL) throws -> ImportedMIDI {
+                  let data = try Data(contentsOf: url)
+                  guard data.count >= 14, data.prefix(4) == Data([77,84,104,100]) else { throw fail("Not a Standard MIDI File") }
+                  let bytes = [UInt8](data.prefix(14))
+                  let format = Int(bytes[8]) * 256 + Int(bytes[9])
+                  let division = Int(bytes[12]) * 256 + Int(bytes[13])
+                  guard format == 0 || format == 1, division > 0, division < 0x8000 else {
+                      throw fail("Only synchronous MIDI format 0/1 with beat-based timing is supported")
+                  }
+                  var sequence: MusicSequence?
+                  guard NewMusicSequence(&sequence) == noErr, let sequence else { throw fail("Cannot allocate MIDI sequence") }
+                  defer { DisposeMusicSequence(sequence) }
+                  guard MusicSequenceFileLoad(sequence, url as CFURL, .midiType, []) == noErr else { throw fail("Cannot read MIDI sequence") }
+                  func seconds(_ beat: Double) -> Double? {
+                      var value = 0.0
+                      guard beat.isFinite, beat >= 0, MusicSequenceGetSecondsForBeats(sequence, beat, &value) == noErr,
+                            value.isFinite, value >= 0 else { return nil }
+                      return value
+                  }
+                  var count: UInt32 = 0
+                  guard MusicSequenceGetTrackCount(sequence, &count) == noErr else { throw fail("Cannot read MIDI tracks") }
+                  var notes: [Note] = []
+                  var pedals: [MechanicalPlanner.Pedal] = []
+                  var lastBeat = 0.0
+                  for index in 0..<count {
+                      var track: MusicTrack?
+                      guard MusicSequenceGetIndTrack(sequence, index, &track) == noErr, let track else { throw fail("Cannot open a MIDI track") }
+                      var iterator: MusicEventIterator?
+                      guard NewMusicEventIterator(track, &iterator) == noErr, let iterator else { throw fail("Cannot read a MIDI track") }
+                      defer { DisposeMusicEventIterator(iterator) }
+                      var hasEvent: DarwinBoolean = false
+                      MusicEventIteratorHasCurrentEvent(iterator, &hasEvent)
+                      while hasEvent.boolValue {
+                          var beat: MusicTimeStamp = 0
+                          var type: MusicEventType = 0
+                          var raw: UnsafeRawPointer?
+                          var size: UInt32 = 0
+                          guard MusicEventIteratorGetEventInfo(iterator, &beat, &type, &raw, &size) == noErr else { throw fail("Malformed MIDI event") }
+                          if type == kMusicEventType_MIDINoteMessage, let raw, size >= UInt32(MemoryLayout<MIDINoteMessage>.size) {
+                              let n = raw.load(as: MIDINoteMessage.self)
+                              if n.channel < 16, n.channel != 9, n.note <= 127, n.velocity > 0, n.velocity <= 127,
+                                 n.duration.isFinite, n.duration > 0,
+                                 let start = seconds(beat), let end = seconds(beat + Double(n.duration)), end > start {
+                                  notes.append(Note(span: .init(start: start, end: end, pitch: n.note, velocity: n.velocity, channel: n.channel),
+                                                    beat: beat, duration: Double(n.duration), track: index))
+                                  lastBeat = max(lastBeat, beat + Double(n.duration))
+                              }
+                          } else if type == kMusicEventType_MIDIChannelMessage, let raw, size >= UInt32(MemoryLayout<MIDIChannelMessage>.size) {
+                              let c = raw.load(as: MIDIChannelMessage.self)
+                              if c.status & 0xF0 == 0xB0, c.status & 0x0F != 9, c.data1 == 64, let time = seconds(beat) {
+                                  pedals.append(.init(time: time, value: min(c.data2, 127), channel: c.status & 0x0F))
+                              }
+                          }
+                          MusicEventIteratorNextEvent(iterator)
+                          MusicEventIteratorHasCurrentEvent(iterator, &hasEvent)
+                      }
+                  }
+                  guard !notes.isEmpty else { throw fail("No playable melodic MIDI notes") }
+                  // Keep a cursor anchor at every tempo change, even inside sustained notes.
+                  var beatPoints: Set<Double> = [0, lastBeat]
+                  var tempoTrack: MusicTrack?
+                  if MusicSequenceGetTempoTrack(sequence, &tempoTrack) == noErr, let tempoTrack {
+                      var iterator: MusicEventIterator?
+                      if NewMusicEventIterator(tempoTrack, &iterator) == noErr, let iterator {
+                          defer { DisposeMusicEventIterator(iterator) }
+                          var hasEvent: DarwinBoolean = false
+                          MusicEventIteratorHasCurrentEvent(iterator, &hasEvent)
+                          while hasEvent.boolValue {
+                              var beat: MusicTimeStamp = 0
+                              var type: MusicEventType = 0
+                              var raw: UnsafeRawPointer?
+                              var size: UInt32 = 0
+                              if MusicEventIteratorGetEventInfo(iterator, &beat, &type, &raw, &size) == noErr,
+                                 type == kMusicEventType_ExtendedTempo, beat.isFinite, beat > 0, beat < lastBeat {
+                                  beatPoints.insert(beat)
+                              }
+                              MusicEventIteratorNextEvent(iterator)
+                              MusicEventIteratorHasCurrentEvent(iterator, &hasEvent)
+                          }
+                      }
+                  }
+                  let anchors = beatPoints.sorted().compactMap { beat in seconds(beat).map { Anchor(beat: beat, seconds: $0) } }
+                  return ImportedMIDI(notes: notes, pedals: pedals, meters: ScoreTiming.meters(in: data), anchors: anchors, lastBeat: lastBeat)
+              }
+              func seconds(at beat: Double) -> Double {
+                  interpolate(beat, input: { $0.beat }, output: { $0.seconds })
+              }
+              func beat(at seconds: Double) -> Double {
+                  interpolate(seconds, input: { $0.seconds }, output: { $0.beat })
+              }
+              private func interpolate(_ value: Double, input: (Anchor) -> Double, output: (Anchor) -> Double) -> Double {
+                  guard let first = anchors.first, let last = anchors.last else { return 0 }
+                  if value <= input(first) { return output(first) }
+                  if value >= input(last) { return output(last) }
+                  var low = 0, high = anchors.count - 1
+                  while high - low > 1 {
+                      let mid = (low + high) / 2
+                      if input(anchors[mid]) <= value { low = mid } else { high = mid }
+                  }
+                  let a = anchors[low], b = anchors[high]
+                  let fraction = (value - input(a)) / max(0.000000001, input(b) - input(a))
+                  return output(a) + fraction * (output(b) - output(a))
+              }
+              // Standard MIDI does not encode hands. Use separated melodic tracks/channels
+              // when feasible, otherwise infer by register.
+              func handAssignments() -> [Int] {
+                  func assignment(_ groups: [UInt32: [Note]], key: (Note) -> UInt32) -> [Int]? {
+                      guard groups.count == 2 else { return nil }
+                      let ordered = groups.map { id, values -> (UInt32, Double) in
+                          let pitches = values.map { Int($0.span.pitch) }.sorted()
+                          return (id, Double(pitches[pitches.count / 2]))
+                      }.sorted { $0.1 < $1.1 }
+                      guard ordered[1].1 - ordered[0].1 >= 5 else { return nil }
+                      return notes.map { key($0) == ordered[0].0 ? 0 : 1 }
+                  }
+                  if let result = assignment(Dictionary(grouping: notes, by: { $0.track }), key: { $0.track }) { return result }
+                  if let result = assignment(Dictionary(grouping: notes, by: { UInt32($0.span.channel) }), key: { UInt32($0.span.channel) }) { return result }
+                  return notes.map { $0.span.pitch < 60 ? 0 : 1 }
+              }
+          }
+          SWIFT
           cat > PianoMentor/MIDIManager.swift <<'SWIFT'
           import Foundation
           import CoreMIDI
@@ -628,76 +774,38 @@ workflows:
                           guard MIDIGetNumberOfDestinations() > 0, destinationIDs.contains(dest) else { status = "MIDI destination unavailable"; return }
                       }
                   }
-                  var sequence: MusicSequence?
-                  guard NewMusicSequence(&sequence) == noErr, let sequence else { status = "Cannot create MIDI sequence"; return }
-                  guard MusicSequenceFileLoad(sequence, url as CFURL, .midiType, []) == noErr else {
-                      DisposeMusicSequence(sequence); status = "Cannot read MIDI song"; return
-                  }
-                  var count: UInt32 = 0
-                  MusicSequenceGetTrackCount(sequence, &count)
+                  let song: ImportedMIDI
+                  do { song = try ImportedMIDI.read(url) }
+                  catch { status = error.localizedDescription; return }
                   var events: [(Double, UInt8, UInt8, UInt8)] = []
                   var notation: [Double: [Int: Double]] = [:]
                   var notationBeats: [Double: Double] = [:]
-                  var notationChannels: [Double: [Int: Int]] = [:]
-                  var lastBeat = 0.0
-                  var noteSpans: [MechanicalPlanner.Note] = []
-                  var pedalEvents: [MechanicalPlanner.Pedal] = []
-                  var shortestDuration = Double.infinity
-                  var longestDuration = 0.0
-                  for index in 0..<count {
-                      var track: MusicTrack?
-                      guard MusicSequenceGetIndTrack(sequence, index, &track) == noErr, let track else { continue }
-                      var iterator: MusicEventIterator?
-                      guard NewMusicEventIterator(track, &iterator) == noErr, let iterator else { continue }
-                      defer { DisposeMusicEventIterator(iterator) }
-                      var hasEvent: DarwinBoolean = false
-                      MusicEventIteratorHasCurrentEvent(iterator, &hasEvent)
-                      while hasEvent.boolValue {
-                          var beat: MusicTimeStamp = 0
-                          var type: MusicEventType = 0
-                          var data: UnsafeRawPointer?
-                          var size: UInt32 = 0
-                          MusicEventIteratorGetEventInfo(iterator, &beat, &type, &data, &size)
-                          if type == kMusicEventType_MIDINoteMessage, let data, size >= UInt32(MemoryLayout<MIDINoteMessage>.size) {
-                              let n = data.load(as: MIDINoteMessage.self)
-                              var start: Float64 = 0, end: Float64 = 0
-                              if n.channel < 16, n.channel != 9, n.note <= 127, n.velocity > 0, n.velocity <= 127, n.duration.isFinite, n.duration > 0, MusicSequenceGetSecondsForBeats(sequence, beat, &start) == noErr,
-                                 MusicSequenceGetSecondsForBeats(sequence, beat + Double(n.duration), &end) == noErr,
-                                 start.isFinite, end.isFinite, start >= 0, end > start {
-                                  shortestDuration = min(shortestDuration, end - start)
-                                  longestDuration = max(longestDuration, end - start)
-                                  let pitch = Int(n.note)
-                                  notation[start, default: [:]][pitch] = max(notation[start]?[pitch] ?? 0, Double(n.duration))
-                                  notationBeats[start] = beat
-                                  notationChannels[start, default: [:]][pitch] = Int(n.channel)
-                                  lastBeat = max(lastBeat, beat + Double(n.duration))
-                                  noteSpans.append(.init(start: start, end: end, pitch: n.note, velocity: n.velocity, channel: n.channel))
-                                  events.append((start, n.note, n.velocity, (0x90 | n.channel)))
-                                  events.append((end, n.note, 0, (0x80 | n.channel)))
-                              }
-                          }
-                          if type == kMusicEventType_MIDIChannelMessage, let data, size >= UInt32(MemoryLayout<MIDIChannelMessage>.size) {
-                              let message = data.load(as: MIDIChannelMessage.self)
-                              var seconds: Float64 = 0
-                              if message.status & 0xF0 == 0xB0, message.status & 0x0F != 9, message.data1 == 64,
-                                 MusicSequenceGetSecondsForBeats(sequence, beat, &seconds) == noErr, seconds.isFinite, seconds >= 0 {
-                                  pedalEvents.append(.init(time: seconds, value: min(message.data2, 127), channel: message.status & 0x0F))
-                                  events.append((seconds, 64, min(message.data2, 127), message.status))
-                              }
-                          }
-                          MusicEventIteratorNextEvent(iterator)
-                          MusicEventIteratorHasCurrentEvent(iterator, &hasEvent)
+                  var notationHands: [Double: [Int: Int]] = [:]
+                  let lastBeat = song.lastBeat
+                  let noteSpans = song.notes.map { $0.span }
+                  var pedalEvents = song.pedals
+                  let shortestDuration = noteSpans.map { $0.end - $0.start }.min() ?? 0
+                  let longestDuration = noteSpans.map { $0.end - $0.start }.max() ?? 0
+                  let inferredHands = song.handAssignments()
+                  let bundledBach = url.lastPathComponent == "Bach - Prelude in C BWV 846.mid"
+                  for (index, note) in song.notes.enumerated() {
+                      let n = note.span
+                      let pitch = Int(n.pitch)
+                      if note.duration >= (notation[n.start]?[pitch] ?? 0) {
+                          notation[n.start, default: [:]][pitch] = note.duration
+                          notationHands[n.start, default: [:]][pitch] = bundledBach ? (n.channel == 0 ? 0 : 1) : inferredHands[index]
                       }
+                      notationBeats[n.start] = note.beat
+                      events.append((n.start, n.pitch, n.velocity, 0x90 | n.channel))
+                      events.append((n.end, n.pitch, 0, 0x80 | n.channel))
                   }
-                  let meters = ScoreTiming.meters(in: (try? Data(contentsOf: url)) ?? Data())
+                  for p in pedalEvents { events.append((p.time, 64, p.value, 0xB0 | p.channel)) }
+                  let meters = song.meters
                   scoreMeter = meters.first.map { "\($0.numerator)/\($0.denominator)" } ?? "4/4"
                   scoreMeasures = ScoreTiming.measureStarts(meters: meters, through: lastBeat)
                   let originalPedals = pedalEvents.count
                   if mechanicalSustain && assistedSustain && pedalEvents.isEmpty {
-                      let pedalBoundaries = scoreMeasures.compactMap { beat -> Double? in
-                          var seconds = 0.0
-                          return MusicSequenceGetSecondsForBeats(sequence, beat, &seconds) == noErr ? seconds : nil
-                      }
+                      let pedalBoundaries = scoreMeasures.map { song.seconds(at: $0) }
                       let end = noteSpans.map { $0.end }.max() ?? 0
                       pedalEvents = ScoreTiming.assistedPedal(boundaries: pedalBoundaries, end: end, speed: songTempo)
                       for event in pedalEvents {
@@ -705,7 +813,6 @@ workflows:
                           for channel in channels { events.append((event.time, 64, event.value, 0xB0 | channel)) }
                       }
                   }
-                  DisposeMusicSequence(sequence)
                   guard events.contains(where: { $0.3 & 0xF0 == 0x90 }) else { status = "No playable MIDI notes"; return }
                   let notationTimes = notation.keys.sorted()
                   func loadNotation() {
@@ -714,11 +821,10 @@ workflows:
                           let pitches = notation[time] ?? [:]
                           return pitches.keys.sorted().map { pitches[$0] ?? 1 }
                       }
-                      let bundledBach = url.lastPathComponent == "Bach - Prelude in C BWV 846.mid"
                       scoreBeats = notationTimes.map { notationBeats[$0] ?? 0 }
                       scoreHands = notationTimes.map { time in
                           (notation[time] ?? [:]).keys.sorted().map { pitch in
-                              bundledBach ? (notationChannels[time]?[pitch] == 0 ? 0 : 1) : (pitch < 60 ? 0 : 1)
+                              notationHands[time]?[pitch] ?? (pitch < 60 ? 0 : 1)
                           }
                       }
                   }
@@ -757,7 +863,7 @@ workflows:
                   songDiagnostics += String(format: " · duration %.0f–%.0f ms", shortestDuration * 1000 / speed, longestDuration * 1000 / speed)
                   songDiagnostics += " · imported \(expectedAttacks) attacks / \(distinctPitches) distinct pitches"
                   if !local { songDiagnostics += " · destination: " + name(dest) }
-                  songDiagnostics += " · original CC64 events: \(originalPedals)"
+                  songDiagnostics += " · \(song.trackCount) melodic tracks · \(max(0, song.anchors.count - 2)) tempo change points · original CC64 events: \(originalPedals)"
                   if originalPedals == 0 && !pedalEvents.isEmpty { songDiagnostics += " · assisted pedal: \(pedalEvents.count) events" }
                   let velocityTest = !local && mechanicalVelocityTest
                   if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
@@ -838,8 +944,8 @@ workflows:
                   let generation = playbackGeneration
                   let displayDelay = local ? 0 : max(0, self.visualDelay)
                   var counts: [UInt16: Int] = [:]
+                  var pedalValues: [UInt8: UInt8] = [:]
                   isPlaying = true
-                  let beatPositions = scoreBeats
                   let physicalLimits = flatten && mechanicalMinimumHold ? ScoreTiming.physicalLimits(events: timeline, hold: mechanicalHoldSeconds, gap: 0.045) : [:]
                   var realAttacks: [UInt8: Double] = [:], realReleases: [UInt8: Double] = [:]
                   // Keep Build 47's prepared acoustic event order, but let hold and
@@ -847,16 +953,7 @@ workflows:
                   var timingCredit = 0.0
                   var lastProgressPublish = -Double.infinity
                   func visualBeat(_ time: Double) -> Double {
-                      guard !onsetTimes.isEmpty, onsetTimes.count == beatPositions.count else { return 0 }
-                      if time <= onsetTimes[0] { return beatPositions[0] }
-                      var low = 0, high = onsetTimes.count - 1
-                      while low < high {
-                          let mid = (low + high + 1) / 2
-                          if onsetTimes[mid] <= time { low = mid } else { high = mid - 1 }
-                      }
-                      guard low + 1 < onsetTimes.count else { return min(lastBeat, beatPositions[low] + max(0, time - onsetTimes[low]) * speed) }
-                      let fraction = (time - onsetTimes[low]) / max(0.000001, onsetTimes[low+1] - onsetTimes[low])
-                      return beatPositions[low] + fraction * (beatPositions[low+1] - beatPositions[low])
+                      song.beat(at: time * speed)
                   }
                   func publishProgress(_ time: Double) {
                       let now = ProcessInfo.processInfo.systemUptime
@@ -924,7 +1021,8 @@ workflows:
                           let key = UInt16(channel) << 8 | UInt16(note)
                           self.songChannels.insert(channel)
                           if command == 0xB0 {
-                              let pedal = velocity >= 64
+                              pedalValues[channel] = velocity
+                              let pedal = pedalValues.values.contains { $0 >= 64 }
                               DispatchQueue.main.asyncAfter(deadline: .now() + displayDelay) { [weak self] in
                                   guard let self, generation == self.playbackGeneration else { return }
                                   self.pedalDown = pedal
@@ -981,11 +1079,14 @@ workflows:
                       let adjusted = max(min(rest, 0.001 * rate), rest - recovered * rate)
                       waitForGroup(i, remaining: adjusted)
                   }
-                  if seekIndex != nil {
-                      // After an acoustic stop, allow the mechanism to release before a fresh attack.
-                      DispatchQueue.main.asyncAfter(deadline: .now() + (local ? 0 : 0.12)) { advance(0) }
-                  } else {
-                      waitForGroup(0, remaining: max(0, timeline[0].0))
+                  let firstWait = seekIndex == nil ? max(0, timeline[0].0) : 0
+                  if local { waitForGroup(0, remaining: firstWait) }
+                  else {
+                      // Score startup only: allow pedal/reset messages and key recovery to settle.
+                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                          guard generation == self.playbackGeneration else { return }
+                          waitForGroup(0, remaining: firstWait)
+                      }
                   }
               }
               private var songChannels: Set<UInt8> = []
@@ -1194,8 +1295,103 @@ workflows:
           }
           SWIFT
 
+          cat > PianoMentor/MIDILibraryStore.swift <<'SWIFT'
+          import Foundation
+          import CryptoKit
+          
+          // The selected Files/iCloud folder is a read-only source. Keep a private offline
+          // copy; never delete or modify the user's originals, even when they are removed.
+          enum MIDILibraryStore {
+              static var folder: URL {
+                  FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MIDI Library", isDirectory: true)
+              }
+              static func problem(_ message: String) -> NSError {
+                  NSError(domain: "PianoMentor Library", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+              }
+              @discardableResult static func copy(_ url: URL, into destination: URL = MIDILibraryStore.folder) throws -> Bool {
+                  let data = try Data(contentsOf: url)
+                  guard data.count <= 32 * 1024 * 1024 else { throw problem("MIDI file exceeds 32 MB") }
+                  guard data.count >= 14, data.prefix(4) == Data([77,84,104,100]) else { throw problem("Not a Standard MIDI File") }
+                  let fm = FileManager.default
+                  try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+                  var target = destination.appendingPathComponent(url.lastPathComponent)
+                  if fm.fileExists(atPath: target.path) {
+                      if (try? Data(contentsOf: target)) == data { return false }
+                      let digest = SHA256.hash(data: data).map { String(format: "%02x", Int($0)) }.joined()
+                      let stem = url.deletingPathExtension().lastPathComponent
+                      target = destination.appendingPathComponent(String(stem.prefix(100)) + " [" + String(digest.prefix(16)) + "]." + url.pathExtension.lowercased())
+                      if (try? Data(contentsOf: target)) == data { return false }
+                      if fm.fileExists(atPath: target.path) { throw problem("Conflicting MIDI filename") }
+                  }
+                  // Validate the same bytes we will save, rather than a different revision
+                  // of a cloud file which might change between reads.
+                  let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mid")
+                  defer { try? fm.removeItem(at: temp) }
+                  try data.write(to: temp, options: .atomic)
+                  _ = try ImportedMIDI.read(temp)
+                  try data.write(to: target, options: .atomic)
+                  return true
+              }
+              struct ScanResult: Sendable {
+                  var fingerprints: [String: String] = [:]
+                  var added = 0
+                  var waiting = 0
+                  var failed = 0
+                  var message = ""
+              }
+              static func scan(bookmark: Data, previous: [String: String]) -> ScanResult {
+                  var result = ScanResult()
+                  do {
+                      var stale = false
+                      let root = try URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &stale)
+                      guard !stale, root.startAccessingSecurityScopedResource() else { throw problem("Select the sync folder again to restore access.") }
+                      defer { root.stopAccessingSecurityScopedResource() }
+                      let fm = FileManager.default
+                      let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]
+                      guard let entries = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
+                          throw problem("Cannot read the linked folder")
+                      }
+                      for case let file as URL in entries {
+                          guard ["mid", "midi"].contains(file.pathExtension.lowercased()) else { continue }
+                          do {
+                              let values = try file.resourceValues(forKeys: Set(keys))
+                              guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                              if values.isUbiquitousItem == true && values.ubiquitousItemDownloadingStatus != .current &&
+                                 values.ubiquitousItemDownloadingStatus != .downloaded {
+                                  try? fm.startDownloadingUbiquitousItem(at: file)
+                                  result.waiting += 1
+                                  continue
+                              }
+                              let signature = "\(values.fileSize ?? -1):\(values.contentModificationDate?.timeIntervalSince1970 ?? -1)"
+                              let key = file.absoluteString
+                              if previous[key] == signature, values.contentModificationDate != nil {
+                                  result.fingerprints[key] = signature
+                                  continue
+                              }
+                              var coordinationError: NSError?
+                              var copyError: Error?
+                              var added = false
+                              NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: file, options: .withoutChanges, error: &coordinationError) { coordinated in
+                                  do { added = try copy(coordinated) } catch { copyError = error }
+                              }
+                              if let coordinationError { throw coordinationError }
+                              if let copyError { throw copyError }
+                              if added { result.added += 1 }
+                              result.fingerprints[key] = signature
+                          } catch { result.failed += 1 }
+                      }
+                      result.message = "\(result.fingerprints.count) linked MIDI files"
+                      if result.added > 0 { result.message += " · \(result.added) new" }
+                      if result.waiting > 0 { result.message += " · \(result.waiting) downloading" }
+                      if result.failed > 0 { result.message += " · \(result.failed) unreadable" }
+                  } catch { result.message = error.localizedDescription }
+                  return result
+              }
+          }
+          SWIFT
           cat > PianoMentor/ContentView.swift <<'SWIFT'
           import SwiftUI
+          import Combine
           import CoreMIDI
           import UniformTypeIdentifiers
           import UIKit
@@ -1220,11 +1416,18 @@ workflows:
               }
               @State private var page: WorkspacePage = .freePlay
               @State private var sidebarVisible = false
+              @AppStorage("midiSyncBookmark") private var syncBookmark = Data()
+              @AppStorage("midiSyncFolderName") private var syncFolderName = ""
+              @State private var syncFingerprints: [String: String] = [:]
+              @State private var syncMessage = ""
+              @State private var syncBusy = false
+              @State private var choosingSyncFolder = false
+              @State private var showDownloadSources = false
               @State private var importingMIDI = false
               @State private var importedSongs: [URL] = []
               @State private var importError = ""
               private var musicFolder: URL {
-                  FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MIDI Library", isDirectory: true)
+                  MIDILibraryStore.folder
               }
               private func refreshSongs() {
                   let imported = ((try? FileManager.default.contentsOfDirectory(at: musicFolder, includingPropertiesForKeys: [.isRegularFileKey])) ?? []).filter {
@@ -1244,25 +1447,34 @@ workflows:
               private func importSong(_ url: URL) throws {
                   let access = url.startAccessingSecurityScopedResource()
                   defer { if access { url.stopAccessingSecurityScopedResource() } }
-                  let data = try Data(contentsOf: url)
-                  guard data.count >= 14, data.prefix(4) == Data([77,84,104,100]) else {
-                      throw NSError(domain: "PianoMentor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not a standard MIDI file"])
+                  try MIDILibraryStore.copy(url)
+              }
+              private func connectSyncFolder(_ url: URL) throws {
+                  guard url.startAccessingSecurityScopedResource() else { throw MIDILibraryStore.problem("Unable to access the selected folder") }
+                  defer { url.stopAccessingSecurityScopedResource() }
+                  syncBookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+                  syncFolderName = url.lastPathComponent
+                  syncFingerprints = [:]
+                  synchronizeFolder()
+              }
+              private func synchronizeFolder() {
+                  guard !syncBookmark.isEmpty, !syncBusy, !midi.isPlaying else { return }
+                  syncBusy = true
+                  let bookmark = syncBookmark, previous = syncFingerprints
+                  Task {
+                      let result = await Task.detached(priority: .utility) {
+                          MIDILibraryStore.scan(bookmark: bookmark, previous: previous)
+                      }.value
+                      syncBusy = false
+                      guard syncBookmark == bookmark else { return }
+                      syncFingerprints = result.fingerprints
+                      syncMessage = result.message
+                      if result.added > 0 || importedSongs.isEmpty { refreshSongs() }
+                      if page == .midi, selectedSong == nil, !midi.isPlaying, let song = importedSongs.first {
+                          selectedSong = song
+                          midi.prepareSong(song)
+                      }
                   }
-                  var sequence: MusicSequence?
-                  guard NewMusicSequence(&sequence) == noErr, let sequence else {
-                      throw NSError(domain: "PianoMentor", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cannot allocate MIDI parser"])
-                  }
-                  defer { DisposeMusicSequence(sequence) }
-                  guard MusicSequenceFileLoad(sequence, url as CFURL, .midiType, []) == noErr else {
-                      throw NSError(domain: "PianoMentor", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid or unreadable MIDI sequence"])
-                  }
-                  try FileManager.default.createDirectory(at: musicFolder, withIntermediateDirectories: true)
-                  var target = musicFolder.appendingPathComponent(url.lastPathComponent)
-                  if FileManager.default.fileExists(atPath: target.path) {
-                      if (try? Data(contentsOf: target)) == data { return }
-                      target = musicFolder.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
-                  }
-                  try data.write(to: target, options: .atomic)
               }
               @State private var songSearch = ""
               @AppStorage("scoreZoom") private var scoreZoom = 1.0
@@ -1297,7 +1509,24 @@ workflows:
               private var songSidebar: some View {
                   List {
                       Section("Songs") {
-                          Button { importingMIDI = true } label: { Label("Import MIDI files or folder", systemImage: "folder.badge.plus") }
+                          Button { showDownloadSources = true } label: { Label("Download MIDI Music", systemImage: "arrow.down.circle.fill") }
+                          Button { choosingSyncFolder = false; importingMIDI = true } label: { Label("Import MIDI files or folder", systemImage: "folder.badge.plus") }
+                              .disabled(syncBusy || midi.isPlaying)
+                          if syncBookmark.isEmpty {
+                              Button { choosingSyncFolder = true; importingMIDI = true } label: { Label("Link iCloud / Files folder", systemImage: "folder.badge.gearshape") }
+                                  .disabled(syncBusy || midi.isPlaying)
+                          } else {
+                              Label(syncFolderName, systemImage: "folder").font(.caption)
+                              if !syncMessage.isEmpty { Text(syncMessage).font(.caption).foregroundStyle(.secondary) }
+                              Button { synchronizeFolder() } label: { Label(syncBusy ? "Checking folder…" : "Sync new MIDI files", systemImage: "arrow.clockwise") }
+                                  .disabled(syncBusy || midi.isPlaying)
+                              Menu("Linked folder options") {
+                                  Button("Change folder") { choosingSyncFolder = true; importingMIDI = true }
+                                  Button("Disconnect folder", role: .destructive) {
+                                      syncBookmark = Data(); syncFolderName = ""; syncFingerprints = [:]; syncMessage = ""
+                                  }
+                              }.disabled(syncBusy || midi.isPlaying)
+                          }
                           if !importError.isEmpty { Text(importError).foregroundStyle(.red) }
                           HStack {
                               Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -1347,7 +1576,7 @@ workflows:
                                   Text("Minimum hold: \(Int(midi.mechanicalHoldSeconds * 1000)) ms")
                                   Slider(value: $midi.mechanicalHoldSeconds, in: 0.10...0.70, step: 0.05)
                               }.disabled(midi.isPlaying)
-                              Text("Repeated keys get a brief release before their next attack. Slow the tempo if fast repetition is constrained.")
+                              Text("Mechanical recovery may lengthen or shorten key holds. Turn it off to preserve the MIDI note durations; slow the tempo if physical repetition is constrained.")
                                   .font(.caption).foregroundStyle(.secondary)
                           }
                           Toggle("Transmit original sustain pedal", isOn: $midi.mechanicalSustain)
@@ -1733,6 +1962,7 @@ workflows:
                       midi.stopPlayback()
                       if target == .midi {
                           refreshSongs()
+                          synchronizeFolder()
                           if selectedSong.map({ importedSongs.contains($0) }) != true {
                               selectedSong = importedSongs.first
                           }
@@ -1826,9 +2056,44 @@ workflows:
                       }
                   }
                   .onChange(of: quality) { _, _ in inversion = 0 }
-                      .fileImporter(isPresented: $importingMIDI, allowedContentTypes: [.midi, .folder], allowsMultipleSelection: true) { result in
+                  .onReceive(Timer.publish(every: 12, on: .main, in: .common).autoconnect()) { _ in
+                      if page == .midi && !importingMIDI && !showDownloadSources { synchronizeFolder() }
+                  }
+                  .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                      if page == .midi && !importingMIDI { refreshSongs(); synchronizeFolder() }
+                  }
+                  .sheet(isPresented: $showDownloadSources) {
+                      NavigationStack {
+                          List {
+                              Section("Free MIDI collections") {
+                                  Link("Mutopia Project · classical scores and MIDI", destination: URL(string: "https://www.mutopiaproject.org/")!)
+                                  Link("A-M Classical · piano MIDI downloads", destination: URL(string: "https://amclassical.com/midi/")!)
+                              }
+                              Section("Save and import") {
+                                  Text("Download a .mid or .midi file in Safari. Save it to your linked iCloud Drive or Files folder, or return here and import it from Downloads. PianoMentor keeps an offline copy.")
+                                  Text("Check the license for each recording or arrangement.")
+                                      .font(.caption).foregroundStyle(.secondary)
+                                  Button("Link a download folder") {
+                                      showDownloadSources = false
+                                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                          choosingSyncFolder = true; importingMIDI = true
+                                      }
+                                  }.disabled(syncBusy || midi.isPlaying)
+                              }
+                          }
+                          .navigationTitle("Download MIDI Music")
+                          .navigationBarTitleDisplayMode(.inline)
+                          .toolbar { Button("Done") { showDownloadSources = false } }
+                      }
+                  }
+                  .fileImporter(isPresented: $importingMIDI, allowedContentTypes: choosingSyncFolder ? [.folder] : [.midi, .folder], allowsMultipleSelection: !choosingSyncFolder) { result in
                           do {
                               importError = ""
+                              if choosingSyncFolder {
+                                  defer { choosingSyncFolder = false }
+                                  if let folder = try result.get().first { try connectSyncFolder(folder) }
+                                  return
+                              }
                               var failures: [String] = []
                               for url in try result.get() {
                                   let access = url.startAccessingSecurityScopedResource()
@@ -2106,10 +2371,11 @@ workflows:
                       sheet.fill(Path(CGRect(x: barX - max(4, beatWidth*0.085), y: 0, width: max(8, beatWidth*0.17), height: size.height)), with: .color(.blue.opacity(0.20)))
                       var cursorLine = Path(); cursorLine.move(to: CGPoint(x: barX, y: 0)); cursorLine.addLine(to: CGPoint(x: barX, y: size.height))
                       sheet.stroke(cursorLine, with: .color(.blue.opacity(0.8)), lineWidth: 2)
-                      for (index, beat) in measures.enumerated() where beat >= leftBeat-1 && beat <= rightBeat+1 {
+                      for (index, beat) in measures.enumerated() {
                           let bx = x(beat)-spacing*1.4
+                          guard bx >= margin-2 && bx <= size.width+2 else { continue }
                           var line = Path(); line.move(to: CGPoint(x: bx, y: y(38))); line.addLine(to: CGPoint(x: bx, y: y(18)))
-                          sheet.stroke(line, with: .foreground, lineWidth: 1.1)
+                          sheet.stroke(line, with: .color(Color.primary.opacity(0.9)), lineWidth: 1.6)
                           sheet.draw(Text("\(index+1)").font(.system(size: max(9, spacing*1.1))).foregroundColor(.secondary), at: CGPoint(x: bx+spacing, y: y(38)-spacing*1.2))
                       }
                       // Highlight only the latest onset of each actually held key, not every
@@ -2467,6 +2733,84 @@ workflows:
           set -e
           swiftc Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/PlannerTests.swift -o /tmp/pianomentor-regression
           /tmp/pianomentor-regression "PianoMentor/Bach - Prelude in C BWV 846.mid"
+          # Original synthetic files: exercise the exact production reader, not a parallel parser.
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          def vlq(x):
+              b=[x&127]; x >>= 7
+              while x: b.insert(0,(x&127)|128); x >>= 7
+              return bytes(b)
+          def track(events):
+              last=0; raw=b''
+              for tick,event in events:
+                  raw+=vlq(tick-last)+bytes(event); last=tick
+              raw+=b'\0\xff\x2f\0'
+              return b'MTrk'+struct.pack('>I',len(raw))+raw
+          def write(path,fmt,tracks):
+              Path(path).write_bytes(b'MThd'+struct.pack('>IHHH',6,fmt,len(tracks),480)+b''.join(track(t) for t in tracks))
+          tempo=[(0,[255,81,3,7,161,32]),(0,[255,88,4,4,2,24,8]),(480,[255,81,3,15,66,64]),(1920,[255,88,4,3,2,24,8])]
+          left=[(0,[176,64,127]),(0,[144,48,90]),(960,[128,48,0]),(960,[176,64,0]),(1920,[144,55,80]),(2400,[128,55,0])]
+          right=[(0,[145,72,100]),(240,[129,72,0]),(240,[177,64,100]),(720,[145,64,80]),(1200,[129,64,0]),(1440,[177,64,0]),(1920,[145,52,75]),(2400,[129,52,0])]
+          write('/tmp/pm-format1.mid',1,[tempo,left,right])
+          write('/tmp/pm-format0.mid',0,[[(0,[255,81,3,7,161,32]),(0,[144,60,90]),(480,[60,0]),(480,[64,90]),(960,[64,0])]])
+          PY
+          cat >/tmp/ImportedMIDITests.swift <<'SWIFT'
+          import Foundation
+          @main struct ImportedMIDITests {
+              static func main() throws {
+                  func near(_ a: Double, _ b: Double) { precondition(abs(a-b) < 0.00001, "\(a) != \(b)") }
+                  let song = try ImportedMIDI.read(URL(fileURLWithPath: "/tmp/pm-format1.mid"))
+                  precondition(song.notes.count == 5 && song.trackCount == 2 && song.pedals.count == 4)
+                  let left = song.notes.first { $0.span.pitch == 48 }!
+                  near(left.span.start, 0); near(left.span.end, 1.5); near(left.duration, 2)
+                  let right = song.notes.first { $0.span.pitch == 72 }!
+                  near(right.span.start, 0); near(right.span.end, 0.25)
+                  near(song.seconds(at: 1.5), 1.0); near(song.beat(at: 1.0), 1.5)
+                  near(song.seconds(at: 5), 4.5)
+                  precondition(ScoreTiming.measureStarts(meters: song.meters, through: song.lastBeat) == [0,4])
+                  let hands = song.handAssignments()
+                  let crossed = song.notes.firstIndex { $0.span.pitch == 52 }!
+                  precondition(hands[crossed] == 1 && hands[song.notes.firstIndex { $0.span.pitch == 48 }!] == 0)
+                  let plan = MechanicalPlanner.build(notes: song.notes.map { $0.span }, pedals: song.pedals, speed: 1,
+                      minimumHold: 0, releaseGap: 0, fixedVelocity: false, includePedal: true)
+                  precondition(plan.events.filter { $0.3 == 0x90 }.count == 5)
+                  precondition(plan.events.filter { $0.3 == 0x80 }.count == 5)
+                  precondition(plan.events.filter { $0.3 == 0x90 && $0.0 == 0 }.count == 2)
+                  let sustain = plan.events.filter { $0.3 == 0xB0 }
+                  precondition(sustain.first?.2 == 127 && sustain.last?.2 == 0)
+                  near(sustain.last!.0, 2.5)
+                  let single = try ImportedMIDI.read(URL(fileURLWithPath: "/tmp/pm-format0.mid"))
+                  precondition(single.notes.count == 2 && single.trackCount == 1)
+                  near(single.notes.first!.span.end, 0.5)
+                  let bach = try ImportedMIDI.read(URL(fileURLWithPath: "PianoMentor/Bach - Prelude in C BWV 846.mid"))
+                  precondition(bach.notes.count == 549 && Set(bach.notes.map { $0.span.pitch }).count == 32)
+                  let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                  defer { try? FileManager.default.removeItem(at: scratch) }
+                  let one = scratch.appendingPathComponent("source1", isDirectory: true)
+                  let two = scratch.appendingPathComponent("source2", isDirectory: true)
+                  let library = scratch.appendingPathComponent("offline", isDirectory: true)
+                  try FileManager.default.createDirectory(at: one, withIntermediateDirectories: true)
+                  try FileManager.default.createDirectory(at: two, withIntermediateDirectories: true)
+                  let first = one.appendingPathComponent("Practice.mid"), second = two.appendingPathComponent("Practice.mid")
+                  try FileManager.default.copyItem(at: URL(fileURLWithPath: "/tmp/pm-format1.mid"), to: first)
+                  try FileManager.default.copyItem(at: URL(fileURLWithPath: "/tmp/pm-format0.mid"), to: second)
+                  let firstCopy = try MIDILibraryStore.copy(first, into: library)
+                  let duplicate = try MIDILibraryStore.copy(first, into: library)
+                  let collision = try MIDILibraryStore.copy(second, into: library)
+                  let repeatCollision = try MIDILibraryStore.copy(second, into: library)
+                  precondition(firstCopy && !duplicate && collision && !repeatCollision)
+                  let cachedFiles = try FileManager.default.contentsOfDirectory(atPath: library.path)
+                  precondition(cachedFiles.count == 2)
+                  let invalid = one.appendingPathComponent("Invalid.mid")
+                  try Data([0,1,2]).write(to: invalid)
+                  do { _ = try MIDILibraryStore.copy(invalid, into: library); fatalError("Invalid MIDI accepted") } catch { }
+                  print("Production reader and offline import: formats 0/1, running status, two tracks, crossing hands, initial onsets, note durations, tempo changes, CC64, duplicate and invalid-file checks, Bach validated")
+              }
+          }
+          SWIFT
+          swiftc Support/MechanicalPlanner.swift Support/ScoreTiming.swift PianoMentor/ImportedMIDI.swift PianoMentor/MIDILibraryStore.swift /tmp/ImportedMIDITests.swift -o /tmp/pianomentor-import-tests
+          /tmp/pianomentor-import-tests
       - name: Generate original offline instrument bank
         script: |
           set -e
