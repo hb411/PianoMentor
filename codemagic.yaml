@@ -479,7 +479,8 @@ workflows:
                   var packet = UnsafeRawPointer(packetList).advanced(by: packetOffset).assumingMemoryBound(to: MIDIPacket.self)
 
                   // Parse the callback as one byte stream: a channel message can span packets.
-                  var bytes: [UInt8] = []
+                  var bytes: [(UInt8, Double)] = []
+                  var captured: [MIDIRecording.Event] = []
                   let packetCount = Int(packetList.pointee.numPackets)
                   var byteCount = 0
                   var sensingCount = 0
@@ -493,12 +494,14 @@ workflows:
                       sensingCount += raw.filter { $0 == 0xFE }.count
                       let musicalBytes = raw.filter { $0 < 0xF8 }
                       if nonRealtimePreview.count < 24 { nonRealtimePreview.append(contentsOf: musicalBytes.prefix(24 - nonRealtimePreview.count)) }
-                      bytes.append(contentsOf: musicalBytes)
+                      let stamp = packet.pointee.timeStamp
+                      let time = stamp == 0 ? receivedAt : Double(AudioConvertHostTimeToNanos(stamp)) / 1_000_000_000
+                      bytes.append(contentsOf: musicalBytes.map { ($0, time) })
                       packet = UnsafePointer(MIDIPacketNext(UnsafeMutablePointer(mutating: packet)))
                   }
                   inputParserLock.lock()
                   var state = inputParserStates[source] ?? InputParserState()
-                  for byte in bytes {
+                  for (byte, time) in bytes {
                       if byte >= 0x80 {
                           state.pending.removeAll(keepingCapacity: true)
                           state.status = byte < 0xF0 ? byte : 0
@@ -509,6 +512,7 @@ workflows:
                       let kind = state.status & 0xF0
                       let count = (kind == 0xC0 || kind == 0xD0) ? 1 : 2
                       guard state.pending.count == count else { continue }
+                      captured.append(.init(seconds: time, status: state.status, data1: state.pending[0], data2: count == 2 ? state.pending[1] : 0))
                       let key = (UInt64(source) << 16) | (UInt64(state.status & 0x0F) << 8)
                       if kind == 0x90 || kind == 0x80 {
                           let note = Int(state.pending[0])
@@ -529,6 +533,7 @@ workflows:
                   let receivedSensing = sensingCount
                   let musicalPreview = nonRealtimePreview.map { String(format: "%02X", Int($0)) }.joined(separator: " ")
                   let receivedEvents = events
+                  let capturedEvents = captured
                   let preview = rawPreview.map { String(format: "%02X", Int($0)) }.joined(separator: " ")
                   DispatchQueue.main.async {
                       guard self.connectedSources.contains(source) else { return }
@@ -540,19 +545,19 @@ workflows:
                       self.musicalBytesBySource[source, default: 0] += receivedMusicalByteCount
                       self.attacksBySource[source, default: 0] += receivedEvents.filter { $0.1 >= 0 && $0.3 }.count
                       let selected = self.selectedSource == nil || self.selectedSource == source
+                      if selected && self.isRecordingInput && !capturedEvents.isEmpty {
+                          if self.recordingOrigin == nil { self.recordingOrigin = capturedEvents[0].seconds }
+                          let origin = self.recordingOrigin ?? receivedAt
+                          for event in capturedEvents {
+                              self.recordingEvents.append(.init(seconds: max(0, event.seconds - origin), status: event.status, data1: event.data1, data2: event.data2))
+                          }
+                          self.recordingStatus = "Recording · \(self.recordingEvents.count) MIDI events"
+                      }
                       for (key, note, velocity, on) in receivedEvents {
                           guard self.connectedSources.contains(UInt32(key >> 16)) else { continue }
                           let channel = UInt8((key >> 8) & 0x0F)
                           self.inputChannels.insert(Int(channel) + 1)
                           guard selected else { continue }
-                          if self.isRecordingInput, note >= 0 || note == -2 || note == -1 {
-                              if self.recordingOrigin == nil { self.recordingOrigin = receivedAt }
-                              let seconds = max(0, receivedAt - (self.recordingOrigin ?? receivedAt))
-                              let status: UInt8 = note < 0 ? 0xB0 : (on ? 0x90 : 0x80)
-                              let data1: UInt8 = note == -2 ? 64 : (note == -1 ? 123 : UInt8(note))
-                              self.recordingEvents.append(.init(seconds: seconds, status: status | channel, data1: data1, data2: UInt8(velocity)))
-                              self.recordingStatus = "Recording · \(self.recordingEvents.count) MIDI events"
-                          }
                           if note == -2 { continue }
                           if note == -1 {
                               self.inputResets += 1
