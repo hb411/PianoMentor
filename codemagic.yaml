@@ -2841,7 +2841,7 @@ workflows:
                   GeometryReader { geo in
                       let compact = geo.size.height < 600
                       let columns = Array(repeating: GridItem(.flexible(), spacing: 6),
-                          count: geo.size.width >= 650 ? 5 : 2)
+                          count: geo.size.width >= 720 ? 6 : (geo.size.width >= 440 ? 3 : 2))
                       let shownNotes = midi.activeNotes.union(midi.heldTouchNotes).union(midi.playbackNotes)
                       VStack(spacing: compact ? 4 : 7) {
                           HStack(alignment: .center) {
@@ -2887,6 +2887,7 @@ workflows:
                               freePlayMenuButton("Chords", systemImage: "pianokeys", compact: compact) { navigate(.chords) }
                               freePlayMenuButton("Scales", systemImage: "music.quarternote.3", compact: compact) { navigate(.scales) }
                               freePlayMenuButton("Music Library", systemImage: "music.note.list", compact: compact) { navigate(.midi) }
+                              freePlayMenuButton("Practice", systemImage: WorkspacePage.practice.symbol, compact: compact) { navigate(.practice) }
                               freePlayMenuButton("Stop all notes", systemImage: "stop.fill", compact: compact, destructive: true) { midi.stopAllNotes() }
                           }
                           .buttonStyle(.bordered)
