@@ -294,6 +294,7 @@ workflows:
           import Combine
           import AVFoundation
           import AudioToolbox
+          import Darwin
 
           final class MIDIManager: ObservableObject {
               @Published var activeNotes: Set<Int> = []
@@ -364,7 +365,8 @@ workflows:
                       formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
                       let title = "MIDI recording " + formatter.string(from: Date()) + " " + String(UUID().uuidString.prefix(6))
                       let url = folder.appendingPathComponent(title).appendingPathExtension("mid")
-                      let capturedLength = ProcessInfo.processInfo.systemUptime - (recordingOrigin ?? ProcessInfo.processInfo.systemUptime)
+                      let stopTime = AVAudioTime.seconds(forHostTime: mach_absolute_time())
+                      let capturedLength = max(0, stopTime - (recordingOrigin ?? stopTime))
                       try MIDIRecording.encode(recordingEvents, endTime: capturedLength).write(to: url, options: .atomic)
                       recordingStatus = "Saved: " + url.lastPathComponent
                       recordingEvents.removeAll()
@@ -375,6 +377,7 @@ workflows:
                   }
               }
               @Published var destinations: [String] = []
+              @Published private(set) var instrumentNames: [String] = []
               @Published var status = "Looking for MIDI…"
 
               private var client = MIDIClientRef()
@@ -438,10 +441,13 @@ workflows:
                           connectionResults.append("\(name(endpoint)): \(result)")
                       } else { connectionResults.append("\(name(endpoint)): connected") }
                   }
-                  var d: [String] = []
-                  for i in 0..<MIDIGetNumberOfDestinations() { d.append(name(MIDIGetDestination(i))) }
+                  let outputEndpoints = (0..<MIDIGetNumberOfDestinations()).map { MIDIGetDestination($0) }
+                  let d = outputEndpoints.map { name($0) }
+                  let identified = (Array(currentSources) + outputEndpoints).map { instrumentName($0) }
+                  let uniqueNames = Array(Set(identified)).sorted()
                   DispatchQueue.main.async {
                       self.sources = s; self.destinations = d
+                      self.instrumentNames = uniqueNames
                       self.sourceIDs = (0..<MIDIGetNumberOfSources()).map { MIDIGetSource($0) }
                       if let selectedSource = self.selectedSource, !currentSources.contains(selectedSource) {
                           if self.isRecordingInput { self.recordingStatus = "Recording source disconnected; save the captured performance." }
@@ -471,6 +477,30 @@ workflows:
                   return value?.takeRetainedValue() as String? ?? "MIDI Device"
               }
 
+              // A generic MIDI interface may not know the attached legacy DIN instrument.
+              // Use CoreMIDI device metadata when available, otherwise keep the endpoint label.
+              private func instrumentName(_ endpoint: MIDIEndpointRef) -> String {
+                  func property(_ object: MIDIObjectRef, _ key: CFString) -> String? {
+                      var value: Unmanaged<CFString>?
+                      guard MIDIObjectGetStringProperty(object, key, &value) == noErr,
+                            let string = value?.takeRetainedValue() as String?,
+                            !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                      return string
+                  }
+                  var entity = MIDIEntityRef()
+                  var device = MIDIDeviceRef()
+                  if MIDIEndpointGetEntity(endpoint, &entity) == noErr, entity != 0,
+                     MIDIEntityGetDevice(entity, &device) == noErr, device != 0 {
+                      let model = property(device, kMIDIPropertyModel) ?? property(device, kMIDIPropertyName)
+                      let maker = property(device, kMIDIPropertyManufacturer)
+                      if let model {
+                          if let maker, !model.localizedCaseInsensitiveContains(maker) { return maker + " " + model }
+                          return model
+                      }
+                  }
+                  return name(endpoint)
+              }
+
               private func handle(_ packetList: UnsafePointer<MIDIPacketList>, source: UInt32) {
                   let receivedAt = ProcessInfo.processInfo.systemUptime
                   var events: [(UInt64, Int, Int, Bool)] = []
@@ -495,7 +525,7 @@ workflows:
                       let musicalBytes = raw.filter { $0 < 0xF8 }
                       if nonRealtimePreview.count < 24 { nonRealtimePreview.append(contentsOf: musicalBytes.prefix(24 - nonRealtimePreview.count)) }
                       let stamp = packet.pointee.timeStamp
-                      let time = stamp == 0 ? receivedAt : Double(AudioConvertHostTimeToNanos(stamp)) / 1_000_000_000
+                      let time = AVAudioTime.seconds(forHostTime: stamp == 0 ? mach_absolute_time() : stamp)
                       bytes.append(contentsOf: musicalBytes.map { ($0, time) })
                       packet = UnsafePointer(MIDIPacketNext(UnsafeMutablePointer(mutating: packet)))
                   }
@@ -547,7 +577,7 @@ workflows:
                       let selected = self.selectedSource == nil || self.selectedSource == source
                       if selected && self.isRecordingInput && !capturedEvents.isEmpty {
                           if self.recordingOrigin == nil { self.recordingOrigin = capturedEvents[0].seconds }
-                          let origin = self.recordingOrigin ?? receivedAt
+                          let origin = self.recordingOrigin ?? capturedEvents[0].seconds
                           for event in capturedEvents {
                               self.recordingEvents.append(.init(seconds: max(0, event.seconds - origin), status: event.status, data1: event.data1, data2: event.data2))
                           }
@@ -1120,6 +1150,8 @@ workflows:
               private var playbackUsesLocal = false
               @Published var visualDelay = 0.35
               @Published var isPlaying = false
+              @Published var practiceTempo = 90.0
+              @Published var practiceRepeat = false
               @Published var playbackNotes: Set<Int> = []
               @Published var lastPlaybackNotes: Set<Int> = []
 
@@ -1200,8 +1232,9 @@ workflows:
               // Controlled mechanical test: eight separate attacks, same channel and velocity.
               func playMechanicalProbe() { playSequence([[48], [52], [55], [60], [64], [67], [72], [76]], duration: 0.7, forceExternal: true, gap: 0.4) }
 
-              func playSequence(_ steps: [[UInt8]], duration: Double = 0.7, forceExternal: Bool = false, gap: Double = 0) {
+              func playSequence(_ steps: [[UInt8]], duration: Double = 0.7, forceExternal: Bool = false, gap: Double = 0, practice: Bool = false) {
                   stopPlayback()
+                  guard !steps.isEmpty, !isRecordingInput else { return }
                   let local = localAudio && !forceExternal
                   let dest = selectedDestination ?? MIDIGetDestination(0)
                   if local {
@@ -1223,6 +1256,9 @@ workflows:
                   func advance(_ index: Int) {
                       guard generation == self.playbackGeneration else { return }
                       guard index < steps.count else { self.stopPlayback(); return }
+                      let interval = practice ? 60 / max(20, self.practiceTempo) : duration + gap
+                      let hold = practice ? interval * 0.80 : duration
+                      let rest = practice ? interval * 0.20 : gap
                       self.sounding = Set(steps[index])
                       let visualNotes = Set(steps[index].map(Int.init))
                       for note in self.sounding {
@@ -1234,7 +1270,7 @@ workflows:
                           self.playbackNotes = visualNotes
                           self.lastPlaybackNotes = visualNotes
                       }
-                      DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+                      DispatchQueue.main.asyncAfter(deadline: .now() + hold) { [weak self] in
                           guard let self, generation == self.playbackGeneration else { return }
                           for note in self.sounding {
                               if local { self.sampler.stopNote(note, onChannel: 0) }
@@ -1244,15 +1280,17 @@ workflows:
                           // Keep the just-played notes visible through the Disklavier's mechanical release.
                           // The next step replaces them; the final step remains as a playback result until
                           // the user plays the Yamaha or starts another playback.
-                          if index + 1 < steps.count {
-                              if gap > 0 {
+                          if index + 1 < steps.count || (practice && self.practiceRepeat) {
+                              // Do not strike the turnaround root twice when looping up and down.
+                              let next = index + 1 < steps.count ? index + 1 : (steps.count > 1 && steps.first == steps.last ? 1 : 0)
+                              if rest > 0 {
                                   DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                                       guard let self, generation == self.playbackGeneration else { return }
                                       self.playbackNotes = []
                                       self.lastPlaybackNotes = []
                                   }
-                                  DispatchQueue.main.asyncAfter(deadline: .now() + gap) { advance(index + 1) }
-                              } else { advance(index + 1) }
+                                  DispatchQueue.main.asyncAfter(deadline: .now() + rest) { advance(next) }
+                              } else { advance(next) }
                           } else {
                               if !local { self.publishOutputDiagnostics() }
                               self.playbackDestination = nil
@@ -1412,6 +1450,90 @@ workflows:
               }
           }
           SWIFT
+          cat > PianoMentor/ScalePractice.swift <<'SWIFT'
+          import Foundation
+
+          // Semitone offsets are independent of engraving and playback routing.
+          enum ScalePractice {
+              struct Scale {
+                  let name: String
+                  let offsets: [Int]
+              }
+              static let roots = ["C","C♯","D","E♭","E","F","F♯","G","A♭","A","B♭","B"]
+              static let catalog: [Scale] = [
+                  .init(name: "Major (Ionian)", offsets: [0,2,4,5,7,9,11]),
+                  .init(name: "Natural minor (Aeolian)", offsets: [0,2,3,5,7,8,10]),
+                  .init(name: "Harmonic minor", offsets: [0,2,3,5,7,8,11]),
+                  .init(name: "Melodic minor (jazz)", offsets: [0,2,3,5,7,9,11]),
+                  .init(name: "Dorian", offsets: [0,2,3,5,7,9,10]),
+                  .init(name: "Phrygian", offsets: [0,1,3,5,7,8,10]),
+                  .init(name: "Lydian", offsets: [0,2,4,6,7,9,11]),
+                  .init(name: "Mixolydian", offsets: [0,2,4,5,7,9,10]),
+                  .init(name: "Locrian", offsets: [0,1,3,5,6,8,10]),
+                  .init(name: "Major pentatonic", offsets: [0,2,4,7,9]),
+                  .init(name: "Minor pentatonic", offsets: [0,3,5,7,10]),
+                  .init(name: "Major blues", offsets: [0,2,3,4,7,9]),
+                  .init(name: "Minor blues", offsets: [0,3,5,6,7,10]),
+                  .init(name: "Chromatic", offsets: [0,1,2,3,4,5,6,7,8,9,10,11]),
+                  .init(name: "Whole tone", offsets: [0,2,4,6,8,10]),
+                  .init(name: "Diminished (half–whole)", offsets: [0,1,3,4,6,7,9,10]),
+                  .init(name: "Diminished (whole–half)", offsets: [0,2,3,5,6,8,9,11]),
+                  .init(name: "Lydian dominant", offsets: [0,2,4,6,7,9,10]),
+                  .init(name: "Altered dominant", offsets: [0,1,3,4,6,8,10]),
+                  .init(name: "Phrygian dominant", offsets: [0,1,4,5,7,8,10]),
+                  .init(name: "Bebop dominant", offsets: [0,2,4,5,7,9,10,11]),
+                  .init(name: "Bebop major", offsets: [0,2,4,5,7,8,9,11]),
+                  .init(name: "Hungarian minor", offsets: [0,2,3,6,7,8,11]),
+                  .init(name: "Double harmonic major", offsets: [0,1,4,5,7,8,11]),
+                  .init(name: "Hirajoshi", offsets: [0,2,3,7,8]),
+                  .init(name: "In Sen", offsets: [0,1,5,7,10]),
+                  .init(name: "Persian", offsets: [0,1,4,5,6,8,11]),
+                  .init(name: "Augmented", offsets: [0,3,4,7,8,11]),
+                  .init(name: "Melodic minor (classical)", offsets: [0,2,3,5,7,9,11])
+              ]
+              enum Hand: String, CaseIterable { case left = "Left", both = "Both", right = "Right" }
+              enum Direction: String, CaseIterable { case up = "Up", down = "Down", both = "Up & down" }
+
+              static func steps(scale: Scale, root: Int, octaves: Int, hand: Hand, direction: Direction) -> [[UInt8]] {
+                  guard (0..<12).contains(root), (1...4).contains(octaves) else { return [] }
+                  var high = (hand == .left ? 48 : 60) + root
+                  while high + 12 * octaves > 108 { high -= 12 }
+                  let bases = hand == .both ? [high - 12, high] : [high]
+                  let up = (0..<octaves).flatMap { octave in scale.offsets.map { octave * 12 + $0 } } + [12 * octaves]
+                  let descendingOffsets = scale.name == "Melodic minor (classical)" ? [0,2,3,5,7,8,10] : scale.offsets
+                  let down = ((0..<octaves).flatMap { octave in descendingOffsets.map { octave * 12 + $0 } } + [12 * octaves]).reversed()
+                  let sequence: [Int]
+                  switch direction {
+                  case .up: sequence = up
+                  case .down: sequence = Array(down)
+                  case .both: sequence = up + Array(down.dropFirst())
+                  }
+                  return sequence.map { offset in bases.map { UInt8($0 + offset) } }
+              }
+
+              // Heptatonic scales use one letter per degree; chromatic and irregular
+              // scales fall back to conventional pitch-class names.
+              static func noteNames(scale: Scale, root: Int) -> [String] {
+                  let name = roots[root]
+                  let letters = ["C","D","E","F","G","A","B"]
+                  let natural = [0,2,4,5,7,9,11]
+                  guard scale.offsets.count == 7, let first = letters.firstIndex(of: String(name.prefix(1))),
+                        scale.name != "Altered dominant" else {
+                      var names = scale.offsets.map { roots[(root + $0) % 12] }
+                      if scale.name == "Minor blues" { names[3] = ["G♭","G","A♭","A","B♭","B","C","D♭","D","E♭","E","F"][root] }
+                      return names + [name]
+                  }
+                  let result = scale.offsets.enumerated().map { index, offset -> String in
+                      let letter = (first + index) % 7
+                      let pc = (root + offset) % 12
+                      var accidental = (pc - natural[letter] + 12) % 12
+                      if accidental > 6 { accidental -= 12 }
+                      return letters[letter] + String(repeating: accidental < 0 ? "♭" : "♯", count: abs(accidental))
+                  }
+                  return result + [name]
+              }
+          }
+          SWIFT
           cat > PianoMentor/ContentView.swift <<'SWIFT'
           import SwiftUI
           import Combine
@@ -1426,13 +1548,15 @@ workflows:
               @AppStorage("chordOctave") private var chordOctave = 4
               @AppStorage("appearanceMode") private var appearanceMode = 0
               @AppStorage("keyHighlight") private var keyHighlight = 0
+              @AppStorage("midiInstrumentAliases") private var instrumentAliases = "{}"
               private enum WorkspacePage: String, CaseIterable {
-                  case freePlay = "Free Play", settings = "Settings", chords = "Chord Library", midi = "MIDI Library"
+                  case freePlay = "Free Play", chords = "Chords", scales = "Scales", midi = "Music Library", settings = "Settings"
                   var symbol: String {
                       switch self {
                       case .freePlay: return "music.note"
                       case .settings: return "gearshape"
                       case .chords: return "pianokeys"
+                      case .scales: return "music.quarternote.3"
                       case .midi: return "music.note.list"
                       }
                   }
@@ -1515,6 +1639,7 @@ workflows:
               @State private var showScorePlayer = false
               @State private var selectedSong: URL?
               @State private var advancedLibrarySettings = false
+              @State private var advancedMIDISettings = false
               private var filteredSongs: [URL] {
                   importedSongs.filter { song in
                       (!favoritesOnly || favoriteNames.contains(song.lastPathComponent)) &&
@@ -1533,7 +1658,7 @@ workflows:
                   List {
                       Section("Songs") {
                           Button { showDownloadSources = true } label: { Label("Download MIDI Music", systemImage: "arrow.down.circle.fill") }
-                          Button { choosingSyncFolder = false; importingMIDI = true } label: { Label("Import MIDI files or folder", systemImage: "folder.badge.plus") }
+                          Button { choosingSyncFolder = false; importingMIDI = true } label: { Label("Import Downloads or folder", systemImage: "folder.badge.plus") }
                               .disabled(syncBusy || midi.isPlaying)
                           if syncBookmark.isEmpty {
                               Button { choosingSyncFolder = true; importingMIDI = true } label: { Label("Link iCloud / Files folder", systemImage: "folder.badge.gearshape") }
@@ -1550,6 +1675,7 @@ workflows:
                                   }
                               }.disabled(syncBusy || midi.isPlaying)
                           }
+                          Text("\(importedSongs.count) songs · offline library").font(.caption).foregroundStyle(.secondary)
                           if !importError.isEmpty { Text(importError).foregroundStyle(.red) }
                           HStack {
                               Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -1762,7 +1888,7 @@ workflows:
                   ("7♯9",[0,4,7,10,15]), ("7♯11",[0,4,7,10,18]),
                   ("6/9",[0,4,7,9,14]), ("m6",[0,3,7,9]), ("m(maj7)",[0,3,7,11]),
                   ("7♭5",[0,4,6,10]), ("7♯5",[0,4,8,10]), ("7alt",[0,4,10,13,15,18,20]),
-                  ("13♭9",[0,4,7,10,13,21]), ("maj7♯11",[0,4,7,11,18]), ("9sus4",[0,5,7,10,14])
+                  ("13♭9",[0,4,7,10,13,21]), ("maj7♯11",[0,4,7,11,18]), ("9sus4",[0,5,7,10,14]), ("5 (perfect fifth)",[0,7])
               ]
               private var chordNotes: [UInt8] {
                   var notes = shapes[quality].1.map { 12 * (min(6, max(2, chordOctave)) + 1) + root + $0 }
@@ -1840,6 +1966,118 @@ workflows:
                       }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
                   }
               }
+              @State private var scaleRoot = 0
+              @State private var scaleIndex = 0
+              @State private var scaleOctaves = 2
+              @State private var scaleHand: ScalePractice.Hand = .right
+              @State private var scaleDirection: ScalePractice.Direction = .both
+              private var selectedScale: ScalePractice.Scale { ScalePractice.catalog[scaleIndex] }
+              private var scaleSteps: [[UInt8]] {
+                  ScalePractice.steps(scale: selectedScale, root: scaleRoot, octaves: scaleOctaves, hand: scaleHand, direction: scaleDirection)
+              }
+              private let fifthRootOrder = [0,7,2,9,4,11,6,1,8,3,10,5]
+              private let fifthMajor = ["C","G","D","A","E","B","F♯","D♭","A♭","E♭","B♭","F"]
+              private let fifthMinor = ["Am","Em","Bm","F♯m","C♯m","G♯m","D♯m","B♭m","Fm","Cm","Gm","Dm"]
+              private var fifthCircle: some View {
+                  VStack(spacing: 8) {
+                      GeometryReader { geo in
+                          let diameter = min(geo.size.width, geo.size.height)
+                          let radius = max(0, diameter * 0.39)
+                          let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+                          ZStack {
+                              Circle().strokeBorder(Color.secondary.opacity(0.35), lineWidth: 1)
+                                  .frame(width: radius * 2, height: radius * 2)
+                                  .position(center)
+                              Text("Major keys").font(.caption).foregroundStyle(.secondary).position(center)
+                              ForEach(fifthRootOrder.indices, id: \.self) { i in
+                                  let angle = Double(i) * Double.pi / 6 - Double.pi / 2
+                                  let selected = scaleRoot == fifthRootOrder[i]
+                                  Button {
+                                      scaleRoot = fifthRootOrder[i]
+                                      scaleIndex = 0
+                                  } label: {
+                                      Text(fifthMajor[i]).font(.caption.bold())
+                                          .frame(width: 34, height: 34)
+                                          .background(selected ? Color.accentColor : Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
+                                          .foregroundStyle(selected ? Color.white : Color.primary)
+                                          .overlay(Circle().strokeBorder(Color.secondary.opacity(0.35), lineWidth: 1))
+                                  }.buttonStyle(.plain)
+                                   .accessibilityLabel(fifthMajor[i] + " major")
+                                   .position(x: center.x + radius * CGFloat(cos(angle)), y: center.y + radius * CGFloat(sin(angle)))
+                              }
+                          }
+                      }.frame(height: 228)
+                      let i = fifthRootOrder.firstIndex(of: scaleRoot) ?? 0
+                      Text("IV  \(fifthMajor[(i + 11) % 12])  ·  I  \(fifthMajor[i])  ·  V  \(fifthMajor[(i + 1) % 12])").font(.subheadline.monospaced())
+                      Text("Relative minor: \(fifthMinor[i])").font(.caption).foregroundStyle(.secondary)
+                  }.disabled(midi.isPlaying)
+              }
+
+              private var scaleControls: some View {
+                  Group {
+                      Section("Scale") {
+                          Picker("Key", selection: $scaleRoot) {
+                              ForEach(ScalePractice.roots.indices, id: \.self) { Text(ScalePractice.roots[$0]).tag($0) }
+                          }
+                          Picker("Scale", selection: $scaleIndex) {
+                              ForEach(ScalePractice.catalog.indices, id: \.self) { Text(ScalePractice.catalog[$0].name).tag($0) }
+                          }
+                          Picker("Octaves", selection: $scaleOctaves) {
+                              ForEach(1...4, id: \.self) { Text("\($0)").tag($0) }
+                          }.pickerStyle(.segmented)
+                          Picker("Hands", selection: $scaleHand) {
+                              ForEach(ScalePractice.Hand.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                          }.pickerStyle(.segmented)
+                          Picker("Direction", selection: $scaleDirection) {
+                              ForEach(ScalePractice.Direction.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                          }
+                      }.disabled(midi.isPlaying)
+                      Section {
+                          DisclosureGroup("Circle of fifths") { fifthCircle }
+                      }
+                      Section("Practice") {
+                          Label("\(Int(midi.practiceTempo)) BPM", systemImage: "metronome")
+                          Slider(value: $midi.practiceTempo, in: 20...240, step: 5)
+                              .accessibilityLabel("Scale tempo")
+                          Toggle("Continuous repeat", isOn: $midi.practiceRepeat)
+                      }
+                  }
+              }
+              private var scalePreview: some View {
+                  GeometryReader { geo in
+                      let shownNotes = midi.isPlaying ? midi.playbackNotes : Set((scaleSteps.first ?? []).map(Int.init))
+                      let allNotes = Set(scaleSteps.flatMap { $0 }.map(Int.init))
+                      VStack(spacing: 8) {
+                          Text(ScalePractice.roots[scaleRoot] + " " + selectedScale.name)
+                              .font(.title2.bold()).multilineTextAlignment(.center)
+                          Text(ScalePractice.noteNames(scale: selectedScale, root: scaleRoot).joined(separator: " – "))
+                              .font(.headline).multilineTextAlignment(.center)
+                          ScoreZoomBar()
+                          LivePitchStaff(notes: shownNotes, liveMode: true)
+                              .frame(maxWidth: .infinity, maxHeight: .infinity)
+                              .clipped().layoutPriority(-1)
+                          KeyboardRangeBar()
+                          KeyboardView(activeNotes: midi.isPlaying ? shownNotes : allNotes, allowRangePinch: true)
+                              .frame(height: max(64, min(160, geo.size.height * 0.25)))
+                          HStack {
+                              Button { sidebarVisible = true } label: { Label("Scale", systemImage: "slider.horizontal.3") }
+                                  .buttonStyle(.bordered)
+                              Button { midi.playSequence(scaleSteps, practice: true) } label: { Label("Play", systemImage: "play.fill") }
+                                  .buttonStyle(.borderedProminent).disabled(midi.isPlaying || midi.isRecordingInput)
+                              Button { midi.stopPlayback() } label: { Label("Stop", systemImage: "stop.fill") }
+                                  .buttonStyle(.bordered).disabled(!midi.isPlaying)
+                              Button { midi.practiceRepeat.toggle() } label: {
+                                  Image(systemName: "repeat").foregroundStyle(midi.practiceRepeat ? Color.accentColor : Color.secondary)
+                              }.buttonStyle(.bordered).accessibilityLabel(midi.practiceRepeat ? "Turn repeat off" : "Turn repeat on")
+                          }
+                          HStack {
+                              Label("\(Int(midi.practiceTempo)) BPM", systemImage: "metronome").font(.caption)
+                              Slider(value: $midi.practiceTempo, in: 20...240, step: 5).accessibilityLabel("Scale tempo")
+                          }
+                      }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
+                  }
+              }
+
               private func freePlayMenuButton(_ title: String, systemImage: String, compact: Bool, destructive: Bool = false, action: @escaping () -> Void) -> some View {
                   Button(role: destructive ? .destructive : nil, action: action) {
                       Label(title, systemImage: systemImage)
@@ -1853,13 +2091,13 @@ workflows:
                   GeometryReader { geo in
                       let compact = geo.size.height < 600
                       let columns = Array(repeating: GridItem(.flexible(), spacing: 6),
-                          count: geo.size.width >= 650 ? 4 : 2)
+                          count: geo.size.width >= 650 ? 5 : 2)
                       let shownNotes = midi.activeNotes.union(midi.heldTouchNotes).union(midi.playbackNotes)
                       VStack(spacing: compact ? 4 : 7) {
                           HStack(alignment: .center) {
                               VStack(alignment: .leading, spacing: 1) {
                                   Text("PianoMentor").font(compact ? .headline : .title2.bold())
-                                  Text(midi.sources.isEmpty ? "No MIDI input" : midi.sources.joined(separator: " · "))
+                                  Text(midi.instrumentNames.isEmpty ? "No MIDI device" : midi.instrumentNames.map { displayInstrument($0) }.joined(separator: " · "))
                                       .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                               }
                               Spacer()
@@ -1895,8 +2133,9 @@ workflows:
                           // These are normal fixed-height buttons, not a scroll view.
                           LazyVGrid(columns: columns, spacing: 4) {
                               freePlayMenuButton("Settings", systemImage: "gearshape", compact: compact) { navigate(.settings) }
-                              freePlayMenuButton("Chord Library", systemImage: "pianokeys", compact: compact) { navigate(.chords) }
-                              freePlayMenuButton("MIDI Library", systemImage: "music.note.list", compact: compact) { navigate(.midi) }
+                              freePlayMenuButton("Chords", systemImage: "pianokeys", compact: compact) { navigate(.chords) }
+                              freePlayMenuButton("Scales", systemImage: "music.quarternote.3", compact: compact) { navigate(.scales) }
+                              freePlayMenuButton("Music Library", systemImage: "music.note.list", compact: compact) { navigate(.midi) }
                               freePlayMenuButton("Stop all notes", systemImage: "stop.fill", compact: compact, destructive: true) { midi.stopAllNotes() }
                           }
                           .buttonStyle(.bordered)
@@ -1907,11 +2146,86 @@ workflows:
                       .frame(maxWidth: .infinity, maxHeight: .infinity)
                   }
               }
+              private var aliases: [String: String] {
+                  (try? JSONDecoder().decode([String: String].self, from: Data(instrumentAliases.utf8))) ?? [:]
+              }
+              private func displayInstrument(_ reported: String) -> String {
+                  if let alias = aliases[reported], !alias.isEmpty { return alias + " (" + reported + ")" }
+                  return reported
+              }
+              private func aliasBinding(_ reported: String) -> Binding<String> {
+                  Binding(get: { aliases[reported] ?? "" }, set: { value in
+                      var names = aliases
+                      let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                      if trimmed.isEmpty { names.removeValue(forKey: reported) }
+                      else { names[reported] = trimmed }
+                      if let data = try? JSONEncoder().encode(names), let json = String(data: data, encoding: .utf8) { instrumentAliases = json }
+                  })
+              }
               private var settingsPanel: some View {
                   NavigationStack {
-                          Form {
+                      Form {
+                          Section("Sound") {
+                          Toggle("Internal audio", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
+                          if midi.localAudio {
+                              Picker("Instrument", selection: Binding(get: { midi.instrument }, set: { midi.selectInstrument($0) })) {
+                                  Text("Concert grand").tag(0)
+                                  Text("Rhodes electric piano").tag(4)
+                                  Text("Hammond-style organ").tag(16)
+                              }
+                              Text("Additional sounds require an available compatible sound bank.").font(.caption)
+                          }
+                          HStack {
+                              Text("Local volume")
+                              Slider(value: Binding(get: { Double(midi.volume) }, set: { midi.setVolume(Float($0)) }), in: 0...1)
+                          }
+                          }
+                          Section("Display & keyboard") {
+                          Picker("Appearance", selection: $appearanceMode) {
+                              Text("System").tag(0)
+                              Text("Light").tag(1)
+                              Text("Dark").tag(2)
+                          }
+                          KeyboardRangeSettings()
+                          Picker("Key highlight", selection: $keyHighlight) {
+                              Text("Blue").tag(0)
+                              Text("Green").tag(1)
+                              Text("Orange").tag(2)
+                              Text("Purple").tag(3)
+                              Text("Red").tag(4)
+                              Text("Teal").tag(5)
+                          }
+                          }
+                          Section("Connected instrument") {
+                              if midi.sources.isEmpty && midi.destinations.isEmpty {
+                                  Label("No MIDI device detected", systemImage: "cable.connector")
+                              } else {
+                                  ForEach(Array(midi.instrumentNames.enumerated()), id: \.offset) { _, name in
+                                      Label(displayInstrument(name), systemImage: "pianokeys")
+                                  }
+                              }
+                              Button { midi.refresh() } label: { Label("Refresh connection", systemImage: "arrow.clockwise") }
+                              Button {
+                                  if midi.isRecordingInput { midi.saveInputRecording(); refreshSongs() }
+                                  else { midi.startInputRecording() }
+                              } label: {
+                                  Label(midi.isRecordingInput ? "Save MIDI recording" : "Record incoming MIDI", systemImage: midi.isRecordingInput ? "stop.circle" : "record.circle")
+                              }
+                              if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
+                          }
+                          Section {
+                              DisclosureGroup(isExpanded: $advancedMIDISettings) {
+                                  if !midi.instrumentNames.isEmpty {
+                                      DisclosureGroup("Name an older instrument") {
+                                          ForEach(midi.instrumentNames, id: \.self) { name in
+                                              Text(name).font(.caption).foregroundStyle(.secondary)
+                                              TextField("Optional instrument name", text: aliasBinding(name))
+                                          }
+                                          Text("A DIN MIDI adapter may identify only the adapter. Use a label for your instrument; it is remembered for that reported connection name.").font(.caption).foregroundStyle(.secondary)
+                                      }
+                                  }
                               Toggle("Legacy MIDI packet transport (diagnostic)", isOn: Binding(get: { midi.mechanicalLegacyPackets }, set: { midi.stopPlayback(); midi.mechanicalLegacyPackets = $0 }))
-                              Section("MIDI connections and diagnostics") {
+                              Group {
                                   Picker("MIDI input", selection: Binding(get: { midi.selectedSource }, set: { midi.selectSource($0) })) {
                                       Text("All connected sources").tag(Optional<MIDIEndpointRef>.none)
                                       ForEach(Array(midi.sourceIDs.enumerated()), id: \.element) { index, endpoint in
@@ -1920,10 +2234,6 @@ workflows:
                                   }.disabled(midi.isRecordingInput)
                                   if midi.sourceIDs.isEmpty { Text("No MIDI input detected").font(.caption) }
                                   if !midi.sourceActivity.isEmpty { Text(midi.sourceActivity).font(.caption) }
-                                  Button(midi.isRecordingInput ? "Save MIDI recording" : "Record incoming MIDI") {
-                                      if midi.isRecordingInput { midi.saveInputRecording() } else { midi.startInputRecording() }
-                                  }
-                                  if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
                                   Text(midi.inputDiagnostics).font(.caption.monospacedDigit())
                                   Text("FE indicates Active Sensing, not notes. If note attacks stay at zero during ENSPIRE playback, compare Keyboard Out and Ensemble Out in Yamaha MIDI I/O, then play a physical key to verify input.")
                                       .font(.caption).foregroundStyle(.secondary)
@@ -1937,14 +2247,14 @@ workflows:
                                   if !midi.outputDiagnostics.isEmpty { Text(midi.outputDiagnostics).font(.caption.monospacedDigit()) }
                                   Button("Refresh MIDI") { midi.refresh() }
                               }
-                              Section("Hardware tests") {
-                                  Button(midi.localAudio ? "Play C4 locally" : "Play C4 on Yamaha") { midi.playC4() }
+                              Group {
+                                  Button(midi.localAudio ? "Play C4 locally" : "Play C4 on connected instrument") { midi.playC4() }
                                   Button("Play C major chord") { midi.playChord() }
                                   Button("Play short passage") { midi.playPassage() }
                                   Button("Test eight mechanical keys") { midi.playMechanicalProbe() }
                                   Button("Stop all notes", role: .destructive) { midi.stopAllNotes() }
                               }
-                              Section("Disklavier live response") {
+                              Group {
                                   Text(midi.touchDispatchDiagnostics).font(.caption.monospacedDigit())
                                   Text("Measures app-side MIDI dispatch, not physical key or sound latency. For live playing, check Yamaha ENSPIRE → Settings → Connection → MIDI I/O → MIDI IN Delay = OFF.")
                                       .font(.caption).foregroundStyle(.secondary)
@@ -1953,38 +2263,29 @@ workflows:
                                       Slider(value: $midi.visualDelay, in: 0...0.8, step: 0.025)
                                   }
                               }
-                              Toggle("Internal audio (experimental)", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
-                              if midi.localAudio {
-                                  Picker("Instrument", selection: Binding(get: { midi.instrument }, set: { midi.selectInstrument($0) })) {
-                                      Text("Acoustic grand").tag(0)
-                                      Text("Electric piano").tag(4)
-                                      Text("Drawbar organ").tag(16)
-                                  }
-                                  Text("Additional sounds require an available compatible sound bank.").font(.caption)
-                              }
-                              HStack {
-                                  Text("Local volume")
-                                  Slider(value: Binding(get: { Double(midi.volume) }, set: { midi.setVolume(Float($0)) }), in: 0...1)
-                              }
-                              Picker("Appearance", selection: $appearanceMode) {
-                                  Text("System").tag(0)
-                                  Text("Light").tag(1)
-                                  Text("Dark").tag(2)
-                              }
-                              KeyboardRangeSettings()
-                              Picker("Key highlight", selection: $keyHighlight) {
-                                  Text("Blue").tag(0)
-                                  Text("Green").tag(1)
-                                  Text("Orange").tag(2)
-                                  Text("Purple").tag(3)
-                                  Text("Red").tag(4)
-                                  Text("Teal").tag(5)
-                              }
+                              } label: { Label("Advanced MIDI settings", systemImage: "slider.horizontal.3") }
                           }
+                          Section {
+                              NavigationLink {
+                                  Form {
+                                      Section {
+                                          Label("PianoMentor", systemImage: "pianokeys").font(.title2.bold())
+                                          Text("Created by Johann Bühringer")
+                                          Text("© 2026 Johann Bühringer")
+                                          Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "—"))").font(.caption)
+                                      }
+                                      Section("Music and sound resources") {
+                                          Text("Imported music retains its original licensing. Only import and share files you have permission to use.")
+                                      }
+                                  }.navigationTitle("About PianoMentor")
+                              } label: { Label("About PianoMentor", systemImage: "info.circle") }
+                          }
+                      }
                       .navigationTitle("Settings")
                       .navigationBarTitleDisplayMode(.inline)
                   }
               }
+
               private func navigate(_ target: WorkspacePage) {
                   if page != target {
                       midi.stopPlayback()
@@ -2030,6 +2331,7 @@ workflows:
                       case .freePlay: Spacer()
                       case .settings: settingsPanel
                       case .chords: Form { chordControls }
+                      case .scales: Form { scaleControls }
                       case .midi: songSidebar
                       }
                   }
@@ -2039,6 +2341,7 @@ workflows:
                   switch page {
                   case .freePlay, .settings: freePlayPanel
                   case .chords: chordPreview
+                  case .scales: scalePreview
                   case .midi:
                       songPreview
                   }
@@ -2064,7 +2367,7 @@ workflows:
                                            }
                                        })
                                       Spacer()
-                                      if page == .chords || page == .midi {
+                                      if page == .chords || page == .scales || page == .midi {
                                           Text(page.rawValue).font(.headline)
                                           Spacer()
                                       }
@@ -2098,7 +2401,8 @@ workflows:
                                   Link("A-M Classical · piano MIDI downloads", destination: URL(string: "https://amclassical.com/midi/")!)
                               }
                               Section("Save and import") {
-                                  Text("Download a .mid or .midi file in Safari. Save it to your linked iCloud Drive or Files folder, or return here and import it from Downloads. PianoMentor keeps an offline copy.")
+                                  Text("Download a .mid or .midi file in Safari. Return here and tap Import Downloads. Choose Recents or Browse → Downloads (iCloud Drive or On My iPad). PianoMentor keeps a permanent offline copy.")
+                                  Button { showDownloadSources = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { choosingSyncFolder = false; importingMIDI = true } } label: { Label("Import Downloads", systemImage: "folder.badge.plus") }.disabled(syncBusy || midi.isPlaying)
                                   Text("Check the license for each recording or arrangement.")
                                       .font(.caption).foregroundStyle(.secondary)
                                   Button("Link a download folder") {
@@ -2123,7 +2427,9 @@ workflows:
                                   return
                               }
                               var failures: [String] = []
-                              for url in try result.get() {
+                              let oldSongs = Set(importedSongs)
+                              let chosen = try result.get()
+                              for url in chosen {
                                   let access = url.startAccessingSecurityScopedResource()
                                   defer { if access { url.stopAccessingSecurityScopedResource() } }
                                   do {
@@ -2142,7 +2448,12 @@ workflows:
                                   } catch { failures.append(url.lastPathComponent + ": " + error.localizedDescription) }
                               }
                               refreshSongs()
-                              if selectedSong == nil, let first = importedSongs.first {
+                              let added = importedSongs.filter { !oldSongs.contains($0) }
+                              if failures.isEmpty, added.count == 1, let song = added.first {
+                                  openSong(song)
+                              } else if failures.isEmpty, chosen.count == 1, let existing = importedSongs.first(where: { $0.lastPathComponent == chosen[0].lastPathComponent }) {
+                                  openSong(existing)
+                              } else if selectedSong == nil, let first = importedSongs.first {
                                   selectedSong = first
                                   midi.prepareSong(first)
                               }
@@ -2166,11 +2477,11 @@ workflows:
               }
 
               private func chordName(_ notes: Set<Int>) -> String? {
-                  guard notes.count >= 3 else { return nil }
+                  guard notes.count >= 2 else { return nil }
                   let pcs = Set(notes.map { $0 % 12 })
                   let names = ["C","C♯","D","E♭","E","F","F♯","G","A♭","A","B♭","B"]
                   let patterns: [(Set<Int>, String)] = [
-                      ([0,4,7], "major"), ([0,3,7], "minor"),
+                      ([0,7], "5"), ([0,4,7], "major"), ([0,3,7], "minor"),
                       ([0,3,6], "diminished"), ([0,4,8], "augmented"),
                       ([0,5,7], "sus4"), ([0,2,7], "sus2"),
                       ([0,4,7,10], "7"), ([0,4,7,11], "maj7"),
@@ -2768,6 +3079,40 @@ workflows:
       - name: Run MIDI regression tests
         script: |
           set -e
+          cat > /tmp/ScalePracticeTests.swift <<'SWIFT'
+          import Foundation
+          @main struct ScalePracticeTests {
+              static func main() {
+                  for scale in ScalePractice.catalog {
+                      precondition(scale.offsets.first == 0 && scale.offsets == Array(Set(scale.offsets)).sorted())
+                      precondition(scale.offsets.allSatisfy { (0..<12).contains($0) })
+                      for root in 0..<12 {
+                          for octaves in 1...4 {
+                              for hand in ScalePractice.Hand.allCases {
+                                  for direction in ScalePractice.Direction.allCases {
+                                      let steps = ScalePractice.steps(scale: scale, root: root, octaves: octaves, hand: hand, direction: direction)
+                                      let length = scale.offsets.count * octaves + 1
+                                      precondition(steps.count == (direction == .both ? length * 2 - 1 : length))
+                                      precondition(steps.allSatisfy { $0.count == (hand == .both ? 2 : 1) && $0.allSatisfy { (21...108).contains(Int($0)) } })
+                                      precondition(steps.first!.first! % 12 == UInt8(root))
+                                      precondition(steps.last!.first! % 12 == UInt8(root))
+                                      if hand == .both { precondition(steps.allSatisfy { Int($0[1]) - Int($0[0]) == 12 }) }
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  let lydian = ScalePractice.catalog.first { $0.name == "Lydian" }!
+                  precondition(ScalePractice.noteNames(scale: lydian, root: 0) == ["C","D","E","F♯","G","A","B","C"])
+                  let classical = ScalePractice.catalog.first { $0.name == "Melodic minor (classical)" }!
+                  let steps = ScalePractice.steps(scale: classical, root: 0, octaves: 1, hand: .right, direction: .both)
+                  precondition(steps.map { Int($0[0]) - 60 } == [0,2,3,5,7,9,11,12,10,8,7,5,3,2,0])
+                  print("Scale practice regression tests passed")
+              }
+          }
+          SWIFT
+          swiftc PianoMentor/ScalePractice.swift /tmp/ScalePracticeTests.swift -o /tmp/pianomentor-scale-tests
+          /tmp/pianomentor-scale-tests
           swiftc Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/PlannerTests.swift -o /tmp/pianomentor-regression
           /tmp/pianomentor-regression "PianoMentor/Bach - Prelude in C BWV 846.mid"
           # Original synthetic files: exercise the exact production reader, not a parallel parser.
