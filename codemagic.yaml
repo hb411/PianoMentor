@@ -876,7 +876,28 @@ workflows:
               @Published private(set) var scorePosition = -1
               @Published private(set) var scoreDurations: [[Double]] = []
               private var selectedSeekBeat: Double?
+              // Musical clock before the optional visual delay, retained when playback stops.
+              private var activeSongBeat: Double?
               private var resumeAfterScrub = false
+              private var resumeHeldNotes = false
+              var songAtEnd: Bool {
+                  !isPlaying && !scoreGroups.isEmpty && !songLoopEnabled && scoreLastBeat > 0 && scorePlayheadBeat >= scoreLastBeat
+              }
+              func hasPreparedSong(_ url: URL) -> Bool { practiceSong == url && !scoreGroups.isEmpty }
+              private func retainSongCursor(_ beat: Double) {
+                  let clamped = min(scoreLastBeat, max(0, beat))
+                  selectedSeekBeat = clamped
+                  scorePlayheadBeat = clamped
+                  scorePosition = ScorePractice.resumeIndex(beats: scoreBeats, at: clamped) - 1
+              }
+              func rewindSong() {
+                  stopPlayback()
+                  // An explicit rewind must return to the piece beginning, not loop A.
+                  // Keep the A/B markers so the passage may be enabled again later.
+                  songLoopEnabled = false
+                  resumeHeldNotes = false
+                  retainSongCursor(0)
+              }
               func beginScoreScrub() {
                   let wasPlaying = isPlaying
                   stopPlayback()
@@ -884,6 +905,7 @@ workflows:
               }
               func previewScoreSeek(_ beat: Double) {
                   guard let index = scoreBeats.indices.min(by: { abs(scoreBeats[$0] - beat) < abs(scoreBeats[$1] - beat) }) else { return }
+                  resumeHeldNotes = false
                   selectedSeekBeat = scoreBeats[index]
                   scorePlayheadBeat = scoreBeats[index]
                   scorePosition = index - 1
@@ -894,24 +916,27 @@ workflows:
                   if resume { resumeSong(url) }
               }
               func resumeSong(_ url: URL) {
-                  playSong(url, fromBeat: selectedSeekBeat)
+                  guard !isPlaying else { return }
+                  if hasPreparedSong(url), !songLoopEnabled,
+                     let beat = selectedSeekBeat, beat >= scoreLastBeat {
+                      status = "End of piece. Return to beginning or drag the score."
+                      return
+                  }
+                  playSong(url, fromBeat: selectedSeekBeat, resumeHeld: resumeHeldNotes)
               }
-              func pauseSong() {
-                  let beat = scorePlayheadBeat
-                  stopPlayback()
-                  previewScoreSeek(beat)
-              }
+              func pauseSong() { stopPlayback() }
               func prepareSong(_ url: URL) { playSong(url, prepareOnly: true) }
 
-              func playSong(_ url: URL, fromBeat: Double? = nil, prepareOnly: Bool = false) {
+              func playSong(_ url: URL, fromBeat: Double? = nil, prepareOnly: Bool = false, resumeHeld: Bool = false) {
                   stopPlayback()
+                  resumeHeldNotes = false
                   if practiceSong != url {
                       practiceSong = url
                       songTranspose = 0
                       songPracticeHand = .both
                       clearLoop()
                   }
-                  selectedSeekBeat = nil
+                  selectedSeekBeat = prepareOnly ? nil : fromBeat
                   resumeAfterScrub = false
                   songDisplayID = UUID()
                   songDiagnostics = ""
@@ -1008,7 +1033,9 @@ workflows:
                   }
                   // Keep the full notation visible even if the selected hand or loop has no notes.
                   guard events.contains(where: { $0.3 & 0xF0 == 0x90 }) else {
-                      loadNotation(); status = "No playable notes in this practice selection"; return
+                      loadNotation()
+                      if let beat = requestedBeat { retainSongCursor(beat) }
+                      status = "No playable notes in this practice selection"; return
                   }
                   // Preserve source order within each event class at equal timestamps.
                   // Release notes before retriggering; apply pedal changes first.
@@ -1047,16 +1074,29 @@ workflows:
                   let attackFloor = !local && mechanicalChannelMode && !velocityTest ? UInt8(mechanicalAttackFloor) : 0
                   if attackFloor > 0 { songDiagnostics += " · acoustic velocity floor \(attackFloor)" }
                   if velocityTest { songDiagnostics += " · diagnostic fixed attack velocity 75" }
-                  let seekIndex = requestedBeat.flatMap { beat in
-                      notationTimes.indices.min(by: { abs((notationBeats[notationTimes[$0]] ?? 0) - beat) < abs((notationBeats[notationTimes[$1]] ?? 0) - beat) })
+                  let notationBeatList = notationTimes.map { notationBeats[$0] ?? 0 }
+                  let seekIndex = requestedBeat.map { ScorePractice.resumeIndex(beats: notationBeatList, at: $0) }
+                  let startTime: Double
+                  if let beat = requestedBeat, let index = seekIndex {
+                      // Use the original onset timestamp when the cursor lands on a note.
+                      // Between notes, retain the exact musical time.
+                      if notationTimes.indices.contains(index), abs(notationBeatList[index] - beat) < 0.00000001 {
+                          startTime = notationTimes[index]
+                      } else { startTime = song.seconds(at: beat) }
+                  } else { startTime = 0 }
+                  let remainingNotes = noteSpans.compactMap { n -> MechanicalPlanner.Note? in
+                      if n.start >= startTime { return n }
+                      guard resumeHeld, n.end > startTime else { return nil }
+                      // Pausing releases all physical keys. Restore only notes whose duration crosses the resume point.
+                      return MechanicalPlanner.Note(start: startTime, end: n.end, pitch: n.pitch, velocity: n.velocity, channel: n.channel)
                   }
-                  let startTime = seekIndex.map { notationTimes[$0] } ?? 0
-                  let remainingNotes = noteSpans.filter { $0.start >= startTime }
                   if remainingNotes.isEmpty {
-                      loadNotation(); status = "No notes in the selected hand or loop"; return
+                      loadNotation()
+                      if let beat = requestedBeat { retainSongCursor(beat) }
+                      status = "No notes after cursor in the selected hand or loop"; return
                   }
-                  // Rebuild note pairs at the selected onset: never send orphan releases
-                  // or replay attacks from before the chosen position.
+                  // Rebuild paired events at the retained cursor, restoring held notes only
+                  // when resuming from pause. Never send orphan releases.
                   if seekIndex != nil {
                       events = events.filter { $0.3 & 0xF0 == 0xB0 }
                       for n in remainingNotes {
@@ -1103,7 +1143,9 @@ workflows:
                       expectedAttacks = timeline.filter { $0.3 & 0xF0 == 0x90 }.count
                   }
                   guard !timeline.isEmpty, timeline.contains(where: { $0.3 & 0xF0 == 0x90 }) else {
-                      loadNotation(); status = "No playable MIDI events"; return
+                      loadNotation()
+                      if let beat = requestedBeat { retainSongCursor(beat) }
+                      status = "No playable MIDI events"; return
                   }
                   if !local && mechanicalDurationTest {
                       // Run imported pitches through the exact hardware-proven probe scheduler.
@@ -1118,10 +1160,8 @@ workflows:
                   let onsetTimes = notationTimes.map { $0 / speed }
                   loadNotation()
                   var cursor = (seekIndex ?? 0) - 1
-                  if let index = seekIndex, scoreBeats.indices.contains(index) {
-                      scorePosition = index - 1
-                      scorePlayheadBeat = scoreBeats[index]
-                  }
+                  if let beat = requestedBeat { retainSongCursor(beat) }
+                  activeSongBeat = requestedBeat ?? 0
                   playbackUsesLocal = local
                   if !local {
                       playbackDestination = dest
@@ -1144,12 +1184,13 @@ workflows:
                       song.beat(at: time * speed)
                   }
                   func publishProgress(_ time: Double) {
+                      let beat = visualBeat(time)
+                      self.activeSongBeat = beat
                       let now = ProcessInfo.processInfo.systemUptime
                       // Limit cursor-only redraws to 30 Hz so Canvas rendering does
                       // not compete with the attack scheduler at high tempos.
                       guard now - lastProgressPublish >= 1.0 / 30.0 else { return }
                       lastProgressPublish = now
-                      let beat = visualBeat(time)
                       DispatchQueue.main.asyncAfter(deadline: .now() + displayDelay) { [weak self] in
                           guard let self, generation == self.playbackGeneration else { return }
                           self.scorePlayheadBeat = beat
@@ -1261,7 +1302,10 @@ workflows:
                                       if self.songLoopEnabled { self.playSong(url, fromBeat: loop.start) }
                                       else { self.stopPlayback() }
                                   }
-                              } else { self.stopPlayback() }
+                              } else {
+                                  self.activeSongBeat = lastBeat
+                                  self.stopPlayback()
+                              }
                           }
                       }
                       if !local && (finished || i % 32 == 0) {
@@ -1302,6 +1346,11 @@ workflows:
               @Published var lastPlaybackNotes: Set<Int> = []
 
               func stopPlayback() {
+                  if let beat = activeSongBeat {
+                      retainSongCursor(beat)
+                      resumeHeldNotes = true
+                      activeSongBeat = nil
+                  }
                   resumeAfterScrub = false
                   for note in Array(touchNotes) { touchOff(note) }
                   playbackGeneration += 1
@@ -1737,6 +1786,17 @@ workflows:
                   guard a.isFinite, b.isFinite, a >= 0, b <= lastBeat, a < b else { return nil }
                   return Bounds(start: a, end: b)
               }
+              // First onset at or after the retained cursor, including exact onsets.
+              // Count is a valid result when the cursor is beyond the last onset.
+              static func resumeIndex(beats: [Double], at beat: Double) -> Int {
+                  var low = 0, high = beats.count
+                  while low < high {
+                      let mid = low + (high - low) / 2
+                      if beats[mid] < beat - 0.00000001 { low = mid + 1 }
+                      else { high = mid }
+                  }
+                  return low
+              }
               static func startingBeat(requested: Double?, loop: Bounds?) -> Double? {
                   guard let loop else { return requested }
                   guard let requested, requested >= loop.start, requested < loop.end else { return loop.start }
@@ -1821,6 +1881,7 @@ workflows:
               }
               @State private var page: WorkspacePage = .freePlay
               @State private var sidebarVisible = false
+              @State private var settingsVisible = false
               @AppStorage("midiSyncBookmark") private var syncBookmark = Data()
               @AppStorage("midiSyncFolderName") private var syncFolderName = ""
               @State private var syncFingerprints: [String: String] = [:]
@@ -1980,11 +2041,12 @@ workflows:
                   }
               }
               private func openSong(_ song: URL) {
-                  if selectedSong != song || midi.scoreGroups.isEmpty {
+                  if selectedSong != song || !midi.hasPreparedSong(song) {
                       selectedSong = song
                       midi.prepareSong(song)
                   }
                   showScorePlayer = true
+                  settingsVisible = false
                   sidebarVisible = false
               }
               private var songSidebar: some View {
@@ -2147,10 +2209,24 @@ workflows:
               }
               private func songTransport(compact: Bool) -> some View {
                   HStack(spacing: compact ? 6 : 12) {
-                      Button { if let selectedSong { midi.resumeSong(selectedSong) } } label: { Label("Play", systemImage: "play.fill") }
-                          .disabled(midi.isPlaying || selectedSong == nil || midi.scoreGroups.isEmpty)
-                      Button { midi.pauseSong() } label: { Label("Stop", systemImage: "stop.fill") }
-                          .disabled(!midi.isPlaying)
+                      Button { if let selectedSong { midi.resumeSong(selectedSong) } } label: {
+                          HStack(spacing: 4) {
+                              Image(systemName: "play.fill")
+                              if !compact { Text("Play") }
+                          }
+                      }.accessibilityLabel("Play")
+                          .disabled(midi.isPlaying || selectedSong == nil || midi.scoreGroups.isEmpty || midi.songAtEnd)
+                      Button { midi.pauseSong() } label: {
+                          HStack(spacing: 4) {
+                              Image(systemName: "pause.fill")
+                              if !compact { Text("Pause") }
+                          }
+                      }.accessibilityLabel("Pause").disabled(!midi.isPlaying)
+                      Button { midi.rewindSong() } label: {
+                          Image(systemName: "backward.end.fill")
+                      }.accessibilityLabel("Return to beginning")
+                          .disabled(selectedSong == nil || midi.scoreGroups.isEmpty)
+                      if midi.songAtEnd { Text("End").font(.caption).foregroundStyle(.secondary) }
                       Text("Tempo")
                       Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
                           .accessibilityLabel("Playback tempo")
@@ -2218,6 +2294,7 @@ workflows:
                                   if showScorePlayer {
                                       Button {
                                           showScorePlayer = false
+                                          settingsVisible = false
                                           sidebarVisible = true
                                       } label: { Label("Library", systemImage: "chevron.left") }
                                   }
@@ -2606,17 +2683,23 @@ workflows:
                       Form {
                           Section("Sound") {
                           Toggle("Internal audio", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
+                              .disabled(midi.isPlaying)
                           if midi.localAudio {
                               Picker("Instrument", selection: Binding(get: { midi.instrument }, set: { midi.selectInstrument($0) })) {
                                   Text("Concert grand").tag(0)
                                   Text("Rhodes electric piano").tag(4)
                                   Text("Hammond-style organ").tag(16)
                               }
+                              .disabled(midi.isPlaying)
                               Text("Additional sounds require an available compatible sound bank.").font(.caption)
                           }
                           HStack {
                               Text("Local volume")
                               Slider(value: Binding(get: { Double(midi.volume) }, set: { midi.setVolume(Float($0)) }), in: 0...1)
+                          }
+                          if midi.isPlaying {
+                              Text("Pause to switch instruments or audio output. Volume and display settings can be changed while playing.")
+                                  .font(.caption).foregroundStyle(.secondary)
                           }
                           }
                           Section("Display & keyboard") {
@@ -2626,6 +2709,7 @@ workflows:
                               Text("Dark").tag(2)
                           }
                           KeyboardRangeSettings()
+                          if page == .midi { ScoreZoomBar() }
                           Picker("Key highlight", selection: $keyHighlight) {
                               Text("Blue").tag(0)
                               Text("Green").tag(1)
@@ -2658,6 +2742,7 @@ workflows:
                                       .font(.caption).foregroundStyle(.secondary)
                               }
                               Button { showingBluetoothMIDI = true } label: { Label("Connect Bluetooth MIDI", systemImage: "wave.3.right") }
+                                  .disabled(midi.isPlaying)
                               Button { midi.refresh() } label: { Label("Refresh connection", systemImage: "arrow.clockwise") }
                               Button {
                                   if midi.isRecordingInput { midi.saveInputRecording(); refreshSongs() }
@@ -2665,6 +2750,7 @@ workflows:
                               } label: {
                                   Label(midi.isRecordingInput ? "Save MIDI recording" : "Record incoming MIDI", systemImage: midi.isRecordingInput ? "stop.circle" : "record.circle")
                               }
+                              .disabled(midi.isPlaying && !midi.isRecordingInput)
                               if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
                           }
                           Section {
@@ -2679,6 +2765,7 @@ workflows:
                                       }
                                   }
                               Toggle("Legacy MIDI packet transport (diagnostic)", isOn: Binding(get: { midi.mechanicalLegacyPackets }, set: { midi.stopPlayback(); midi.mechanicalLegacyPackets = $0 }))
+                                  .disabled(midi.isPlaying)
                               Group {
                                   Picker("MIDI input", selection: Binding(get: { midi.selectedSource }, set: { midi.selectSource($0) })) {
                                       Text("All connected sources").tag(Optional<MIDIEndpointRef>.none)
@@ -2697,7 +2784,7 @@ workflows:
                                       ForEach(Array(midi.destinationIDs.enumerated()), id: \.element) { index, endpoint in
                                           Text(index < midi.destinations.count ? midi.destinations[index] : "MIDI Device").tag(Optional(endpoint))
                                       }
-                                  }
+                                  }.disabled(midi.isPlaying)
                                   if !midi.outputDiagnostics.isEmpty { Text(midi.outputDiagnostics).font(.caption.monospacedDigit()) }
                                   Button("Refresh MIDI") { midi.refresh() }
                               }
@@ -2706,8 +2793,8 @@ workflows:
                                   Button("Play C major chord") { midi.playChord() }
                                   Button("Play short passage") { midi.playPassage() }
                                   Button("Test eight mechanical keys") { midi.playMechanicalProbe() }
-                                  Button("Stop all notes", role: .destructive) { midi.stopAllNotes() }
-                              }
+                              }.disabled(midi.isPlaying)
+                              Button("Stop all notes", role: .destructive) { midi.stopAllNotes() }
                               Group {
                                   Text(midi.touchDispatchDiagnostics).font(.caption.monospacedDigit())
                                   Text("Measures app-side MIDI dispatch, not physical key or sound latency. For live playing, check Yamaha ENSPIRE → Settings → Connection → MIDI I/O → MIDI IN Delay = OFF.")
@@ -2715,7 +2802,7 @@ workflows:
                                   HStack {
                                       Text("Score visual delay: \(Int(midi.visualDelay * 1000)) ms")
                                       Slider(value: $midi.visualDelay, in: 0...0.8, step: 0.025)
-                                  }
+                                  }.disabled(midi.isPlaying)
                               }
                               } label: { Label("Advanced MIDI settings", systemImage: "slider.horizontal.3") }
                           }
@@ -2741,6 +2828,15 @@ workflows:
               }
 
               private func navigate(_ target: WorkspacePage) {
+                  // Settings is a panel, not a new musical workspace. Keep the player alive.
+                  if target == .settings {
+                      withAnimation(.easeInOut(duration: 0.2)) {
+                          settingsVisible = true
+                          sidebarVisible = true
+                      }
+                      return
+                  }
+                  settingsVisible = false
                   if page != target {
                       midi.stopPlayback()
                       if target == .midi {
@@ -2749,7 +2845,7 @@ workflows:
                           if selectedSong.map({ importedSongs.contains($0) }) != true {
                               selectedSong = importedSongs.first
                           }
-                          if let selectedSong { midi.prepareSong(selectedSong) }
+                          if let selectedSong, !midi.hasPreparedSong(selectedSong) { midi.prepareSong(selectedSong) }
                       }
                       showScorePlayer = false
                       page = target
@@ -2777,16 +2873,20 @@ workflows:
                                       .frame(maxWidth: .infinity, minHeight: 34)
                               }
                               .buttonStyle(.bordered)
-                              .tint(page == item ? Color.accentColor : Color.secondary)
+                              .tint((settingsVisible ? item == .settings : page == item) ? Color.accentColor : Color.secondary)
                           }
                       }.padding(8)
                       Divider()
-                      switch page {
-                      case .freePlay: Spacer()
-                      case .settings: settingsPanel
-                      case .chords: Form { chordControls }
-                      case .scales: Form { scaleControls }
-                      case .midi: songSidebar
+                      if settingsVisible {
+                          settingsPanel
+                      } else {
+                          switch page {
+                          case .freePlay: Spacer()
+                          case .settings: settingsPanel
+                          case .chords: Form { chordControls }
+                          case .scales: Form { scaleControls }
+                          case .midi: songSidebar
+                          }
                       }
                   }
                   .background(Color(uiColor: .systemGroupedBackground))
@@ -2825,6 +2925,12 @@ workflows:
                                           Text(page.rawValue).font(.headline)
                                           Spacer()
                                       }
+                                      Button {
+                                          if settingsVisible && sidebarVisible {
+                                              withAnimation { settingsVisible = false; sidebarVisible = false }
+                                          } else { navigate(.settings) }
+                                      } label: { Image(systemName: "gearshape").frame(width: 44, height: 36) }
+                                          .accessibilityLabel(settingsVisible && sidebarVisible ? "Close settings" : "Open settings")
                                       if page != .freePlay && page != .settings {
                                           Button { navigate(.freePlay) } label: { Image(systemName: "house").frame(width: 44, height: 36) }
                                               .accessibilityLabel("Free Play")
@@ -3604,6 +3710,13 @@ workflows:
                   precondition(ScorePractice.Hand.left.includes(0) && !ScorePractice.Hand.left.includes(1))
                   precondition(ScorePractice.Hand.right.includes(1) && !ScorePractice.Hand.right.includes(0))
                   precondition(ScorePractice.Hand.both.includes(0) && ScorePractice.Hand.both.includes(1))
+                  // Pause/resume starts from the retained beat, never silently from zero.
+                  let onsets = [0.0, 0.5, 1.0, 1.5, 4.0, 9.0]
+                  precondition(ScorePractice.resumeIndex(beats: onsets, at: 0) == 0)
+                  precondition(ScorePractice.resumeIndex(beats: onsets, at: 1.5) == 3)
+                  precondition(ScorePractice.resumeIndex(beats: onsets, at: 2.0) == 4)
+                  precondition(ScorePractice.resumeIndex(beats: onsets, at: 9.5) == onsets.count)
+                  precondition(ScorePractice.resumeIndex(beats: [], at: 1.0) == 0)
                   let loop = ScorePractice.bounds(start: 4, end: 12, lastBeat: 20)!
                   precondition(ScorePractice.startingBeat(requested: 3, loop: loop) == 4)
                   precondition(ScorePractice.startingBeat(requested: 12, loop: loop) == 4)
