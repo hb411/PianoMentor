@@ -779,17 +779,40 @@ workflows:
                   engine.mainMixerNode.outputVolume = volume
               }
 
+              // Only the score player has a retained musical clock. Exercises still require
+              // a deliberate stop before changing their actual audio route or instrument.
+              private var liveSongURL: URL? { isPlaying && activeSongBeat != nil ? practiceSong : nil }
+              var canChangeSongSettings: Bool { !isPlaying || liveSongURL != nil }
+              @Published private(set) var playbackChangeMessage: String?
+
+              private func resumeAfterSettingsChange(_ url: URL?) {
+                  guard let url else { return }
+                  resumeSong(url)
+                  if !isPlaying { playbackChangeMessage = status }
+              }
+
               func selectInstrument(_ program: Int) {
-                  guard [0, 4, 16].contains(program), program != instrument else { return }
+                  guard canChangeSongSettings, [0, 4, 16].contains(program), program != instrument else { return }
+                  let resume = liveSongURL
                   stopPlayback()
+                  playbackChangeMessage = nil
                   let previous = instrument
                   instrument = program
-                  do { try configureAudio() }
-                  catch {
+                  do {
+                      try configureAudio()
+                      resumeAfterSettingsChange(resume)
+                  } catch {
+                      let message = error.localizedDescription
                       instrument = previous
                       loadedInstrument = nil
-                      try? configureAudio()
-                      status = error.localizedDescription
+                      do {
+                          try configureAudio()
+                          resumeAfterSettingsChange(resume)
+                          playbackChangeMessage = "Could not load the new sound. The previous instrument is restored. " + message
+                      } catch {
+                          playbackChangeMessage = "Could not restore the previous sound. " + error.localizedDescription
+                      }
+                      status = playbackChangeMessage ?? message
                   }
               }
 
@@ -799,18 +822,38 @@ workflows:
               }
 
               func setLocalAudio(_ enabled: Bool) {
+                  guard canChangeSongSettings, enabled != localAudio else { return }
+                  playbackChangeMessage = nil
+                  // Never stop the current song merely to switch to a missing device.
+                  if !enabled {
+                      guard let dest = selectedDestination ?? destinationIDs.first, destinationIDs.contains(dest) else {
+                          playbackChangeMessage = "Connect a MIDI output before switching off internal audio."
+                          return
+                      }
+                  }
+                  let resume = liveSongURL
+                  let previous = localAudio
+                  let previousFallback = automaticLocalFallback
                   stopPlayback()
                   automaticLocalFallback = false
                   localAudio = enabled
                   if enabled {
                       do { try configureAudio() }
-                      catch { status = error.localizedDescription }
+                      catch {
+                          localAudio = previous
+                          automaticLocalFallback = previousFallback
+                          resumeAfterSettingsChange(resume)
+                          playbackChangeMessage = "Could not enable internal audio. " + error.localizedDescription
+                          status = playbackChangeMessage ?? error.localizedDescription
+                          return
+                      }
                   }
+                  resumeAfterSettingsChange(resume)
               }
 
               @Published var songTempo = 1.0
               @Published private(set) var songTranspose = 0
-              @Published var songPracticeHand: ScorePractice.Hand = .both
+              @Published private(set) var songPracticeHand: ScorePractice.Hand = .both
               @Published var songLoopEnabled = false
               @Published private(set) var songLoopStart: Double?
               @Published private(set) var songLoopEnd: Double?
@@ -837,11 +880,30 @@ workflows:
                   songLoopStart = nil; songLoopEnd = nil
               }
               func setSongTranspose(_ semitones: Int, url: URL) {
-                  guard !isPlaying else { return }
-                  let beat = scorePlayheadBeat
-                  songTranspose = min(12, max(-12, semitones))
-                  prepareSong(url)
-                  previewScoreSeek(beat)
+                  let value = min(12, max(-12, semitones))
+                  guard canChangeSongSettings, hasPreparedSong(url), value != songTranspose else { return }
+                  let resume = liveSongURL
+                  if resume != nil { stopPlayback() }
+                  let beat = selectedSeekBeat ?? scorePlayheadBeat
+                  let restoreHeld = resumeHeldNotes
+                  playbackChangeMessage = nil
+                  songTranspose = value
+                  if let resume {
+                      // Rebuild transposed pitches and note pairs only from the retained cursor.
+                      resumeAfterSettingsChange(resume)
+                  } else {
+                      prepareSong(url)
+                      retainSongCursor(beat)
+                      resumeHeldNotes = restoreHeld
+                  }
+              }
+              func setSongPracticeHand(_ hand: ScorePractice.Hand, url: URL) {
+                  guard canChangeSongSettings, hasPreparedSong(url), hand != songPracticeHand else { return }
+                  let resume = liveSongURL
+                  if resume != nil { stopPlayback() }
+                  playbackChangeMessage = nil
+                  songPracticeHand = hand
+                  resumeAfterSettingsChange(resume)
               }
               @Published var mechanicalChannelMode = true { didSet { saveOutputProfile() } }
               @Published var mechanicalMinimumHold = true { didSet { saveOutputProfile() } }
@@ -891,6 +953,7 @@ workflows:
                   scorePosition = ScorePractice.resumeIndex(beats: scoreBeats, at: clamped) - 1
               }
               func rewindSong() {
+                  playbackChangeMessage = nil
                   stopPlayback()
                   // An explicit rewind must return to the piece beginning, not loop A.
                   // Keep the A/B markers so the passage may be enabled again later.
@@ -904,6 +967,7 @@ workflows:
                   resumeAfterScrub = wasPlaying
               }
               func previewScoreSeek(_ beat: Double) {
+                  playbackChangeMessage = nil
                   guard let index = scoreBeats.indices.min(by: { abs(scoreBeats[$0] - beat) < abs(scoreBeats[$1] - beat) }) else { return }
                   resumeHeldNotes = false
                   selectedSeekBeat = scoreBeats[index]
@@ -917,6 +981,7 @@ workflows:
               }
               func resumeSong(_ url: URL) {
                   guard !isPlaying else { return }
+                  playbackChangeMessage = nil
                   if hasPreparedSong(url), !songLoopEnabled,
                      let beat = selectedSeekBeat, beat >= scoreLastBeat {
                       status = "End of piece. Return to beginning or drag the score."
@@ -925,7 +990,10 @@ workflows:
                   playSong(url, fromBeat: selectedSeekBeat, resumeHeld: resumeHeldNotes)
               }
               func pauseSong() { stopPlayback() }
-              func prepareSong(_ url: URL) { playSong(url, prepareOnly: true) }
+              func prepareSong(_ url: URL) {
+                  playbackChangeMessage = nil
+                  playSong(url, prepareOnly: true)
+              }
 
               func playSong(_ url: URL, fromBeat: Double? = nil, prepareOnly: Bool = false, resumeHeld: Bool = false) {
                   stopPlayback()
@@ -1866,6 +1934,7 @@ workflows:
               @AppStorage("chordOctave") private var chordOctave = 4
               @AppStorage("appearanceMode") private var appearanceMode = 0
               @AppStorage("keyHighlight") private var keyHighlight = 0
+              @AppStorage("keyboardStyle") private var keyboardStyle = 0
               @AppStorage("midiInstrumentAliases") private var instrumentAliases = "{}"
               private enum WorkspacePage: String, CaseIterable {
                   case freePlay = "Free Play", chords = "Chords", scales = "Scales", midi = "Music Library", settings = "Settings"
@@ -2130,7 +2199,7 @@ workflows:
                               .disabled(midi.isPlaying || !midi.mechanicalSustain)
                           DisclosureGroup("Advanced settings", isExpanded: $advancedLibrarySettings) {
                           Toggle("Internal audio", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
-                              .disabled(midi.isPlaying)
+                              .disabled(!midi.canChangeSongSettings)
                           Text(midi.localAudio ? "Playback: internal piano" : (midi.mechanicalChannelMode ? "Playback: acoustic piano" : "Playback: standard MIDI"))
                               .font(.caption).foregroundStyle(.secondary)
                           Toggle("Acoustic piano routing (MIDI channel 1)", isOn: Binding(get: { midi.mechanicalChannelMode }, set: { midi.selectAcousticProfile($0) }))
@@ -2260,16 +2329,21 @@ workflows:
                               if let song = selectedSong {
                                   Stepper(value: Binding(get: { midi.songTranspose }, set: { midi.setSongTranspose($0, url: song) }), in: -12...12) {
                                       Text(midi.songTranspose == 0 ? "Original key" : String(format: "%+d semitones", midi.songTranspose))
-                                  }.disabled(midi.isPlaying)
-                                  Button("Original key") { midi.setSongTranspose(0, url: song) }.disabled(midi.isPlaying)
+                                  }.disabled(!midi.canChangeSongSettings)
+                                  Button("Original key") { midi.setSongTranspose(0, url: song) }.disabled(!midi.canChangeSongSettings)
                               }
                               Text("The original file is not modified. Notes outside MIDI pitch range are omitted.").font(.caption).foregroundStyle(.secondary)
                           }
                           Section("Hands") {
-                              Picker("Play", selection: $midi.songPracticeHand) {
-                                  ForEach(ScorePractice.Hand.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                              }.pickerStyle(.segmented).disabled(midi.isPlaying)
+                              if let song = selectedSong {
+                                  Picker("Play", selection: Binding(get: { midi.songPracticeHand }, set: { midi.setSongPracticeHand($0, url: song) })) {
+                                      ForEach(ScorePractice.Hand.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                                  }.pickerStyle(.segmented).disabled(!midi.canChangeSongSettings)
+                              }
                               Text("The complete score remains visible. MIDI hand assignments are inferred from tracks, channels or note register.").font(.caption).foregroundStyle(.secondary)
+                          }
+                          if let message = midi.playbackChangeMessage {
+                              Text(message).font(.caption).foregroundStyle(.secondary)
                           }
                           Section("Repeat passage") {
                               Toggle("Continuous repeat", isOn: $midi.songLoopEnabled).disabled(midi.isPlaying)
@@ -2308,6 +2382,9 @@ workflows:
                                   }
                               }
                               songTransport(compact: compact)
+                              if let message = midi.playbackChangeMessage {
+                                  Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                              }
                               if !midi.scoreGroups.isEmpty { songPracticeBar }
                               HStack(spacing: 6) {
                                   Spacer(minLength: 0)
@@ -2683,14 +2760,14 @@ workflows:
                       Form {
                           Section("Sound") {
                           Toggle("Internal audio", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
-                              .disabled(midi.isPlaying)
+                              .disabled(!midi.canChangeSongSettings)
                           if midi.localAudio {
                               Picker("Instrument", selection: Binding(get: { midi.instrument }, set: { midi.selectInstrument($0) })) {
                                   Text("Concert grand").tag(0)
                                   Text("Rhodes electric piano").tag(4)
                                   Text("Hammond-style organ").tag(16)
                               }
-                              .disabled(midi.isPlaying)
+                              .disabled(!midi.canChangeSongSettings)
                               Text("Additional sounds require an available compatible sound bank.").font(.caption)
                           }
                           HStack {
@@ -2698,8 +2775,11 @@ workflows:
                               Slider(value: Binding(get: { Double(midi.volume) }, set: { midi.setVolume(Float($0)) }), in: 0...1)
                           }
                           if midi.isPlaying {
-                              Text("Pause to switch instruments or audio output. Volume and display settings can be changed while playing.")
+                              Text(midi.canChangeSongSettings ? "Sound or output changes resume at the same score position after a short transition." : "Pause this exercise to change the instrument or audio output.")
                                   .font(.caption).foregroundStyle(.secondary)
+                          }
+                          if let message = midi.playbackChangeMessage {
+                              Text(message).font(.caption).foregroundStyle(.secondary)
                           }
                           }
                           Section("Display & keyboard") {
@@ -2707,6 +2787,13 @@ workflows:
                               Text("System").tag(0)
                               Text("Light").tag(1)
                               Text("Dark").tag(2)
+                          }
+                          VStack(alignment: .leading, spacing: 6) {
+                              Text("Keyboard style")
+                              Picker("Keyboard style", selection: $keyboardStyle) {
+                                  Text("Flat").tag(0)
+                                  Text("3D").tag(1)
+                              }.pickerStyle(.segmented).labelsHidden()
                           }
                           KeyboardRangeSettings()
                           if page == .midi { ScoreZoomBar() }
@@ -3593,6 +3680,7 @@ workflows:
               var onUp: ((Int) -> Void)? = nil
               var allowRangePinch = false
               @AppStorage("keyHighlight") private var keyHighlight = 0
+              @AppStorage("keyboardStyle") private var keyboardStyle = 0
               private var highlight: Color { [Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))] }
               @AppStorage("keyboardOctaves") private var keyboardOctaves = 0
               @AppStorage("keyboardStartOctave") private var keyboardStartOctave = 3
@@ -3607,8 +3695,7 @@ workflows:
                       ZStack(alignment: .topLeading) {
                           HStack(spacing: 0) {
                               ForEach(whites, id: \.self) { n in
-                                  Rectangle().fill(activeNotes.contains(n) ? highlight.opacity(0.55) : Color.white)
-                                      .overlay(Rectangle().stroke(Color.black, lineWidth: 0.5))
+                                  whiteKey(pressed: activeNotes.contains(n), width: w, height: geo.size.height)
                                       .overlay(alignment: .bottom) {
                                           if n % 12 == 0 || n == 21 {
                                               Text(n == 21 ? "A0" : "C\(n / 12 - 1)")
@@ -3620,7 +3707,7 @@ workflows:
                           }
                           ForEach(start...end, id: \.self) { n in
                               if black.contains(n % 12), let wi = whiteIndex(before: n, whites: whites) {
-                                  Rectangle().fill(activeNotes.contains(n) ? highlight : Color.black)
+                                  blackKey(pressed: activeNotes.contains(n), width: w * 0.62, height: geo.size.height * 0.62)
                                       .frame(width: w * 0.62, height: geo.size.height * 0.62)
                                       .offset(x: CGFloat(wi + 1) * w - w * 0.31)
                               }
@@ -3636,6 +3723,63 @@ workflows:
                       }, including: allowRangePinch ? .all : .none)
                   }
               }
+              // Raised key faces are cosmetic. PianoTouchSurface uses exactly the same geometry
+              // for both styles, including the 62% black-key height and width.
+              @ViewBuilder private func whiteKey(pressed: Bool, width: CGFloat, height: CGFloat) -> some View {
+                  if keyboardStyle == 1 {
+                      let lip = min(height * 0.055, max(0.7, min(3.8, width * 0.13)))
+                      let depth = pressed ? lip * 0.42 : lip
+                      let radius = min(2, width * 0.07)
+                      ZStack(alignment: .top) {
+                          RoundedRectangle(cornerRadius: radius)
+                              .fill(pressed ? highlight.opacity(0.85) : Color(white: 0.65))
+                          RoundedRectangle(cornerRadius: radius)
+                              .fill(LinearGradient(
+                                  colors: pressed
+                                      ? [highlight.opacity(0.78), highlight.opacity(0.42), highlight.opacity(0.60)]
+                                      : [Color(white: 0.88), Color(white: 0.995), Color(white: 0.96)],
+                                  startPoint: .top, endPoint: .bottom))
+                              .overlay(RoundedRectangle(cornerRadius: radius)
+                                  .strokeBorder(Color.black.opacity(0.24), lineWidth: min(0.65, width * 0.06)))
+                              .padding(.bottom, depth)
+                              .padding(.horizontal, min(0.4, width * 0.025))
+                      }
+                      .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(Color.black.opacity(0.68), lineWidth: 0.5))
+                  } else {
+                      Rectangle().fill(pressed ? highlight.opacity(0.55) : Color.white)
+                          .overlay(Rectangle().stroke(Color.black, lineWidth: 0.5))
+                  }
+              }
+
+              @ViewBuilder private func blackKey(pressed: Bool, width: CGFloat, height: CGFloat) -> some View {
+                  if keyboardStyle == 1 {
+                      let edge = min(1.4, width * 0.11)
+                      let lip = min(height * 0.105, max(0.8, min(4.5, width * 0.34)))
+                      let depth = pressed ? lip * 0.42 : lip
+                      let radius = min(2.4, width * 0.11)
+                      ZStack(alignment: .top) {
+                          RoundedRectangle(cornerRadius: radius)
+                              .fill(pressed ? highlight.opacity(0.65) : Color(white: 0.035))
+                          RoundedRectangle(cornerRadius: radius * 0.75)
+                              .fill(LinearGradient(
+                                  colors: pressed
+                                      ? [highlight.opacity(0.92), highlight, highlight.opacity(0.76)]
+                                      : [Color(white: 0.28), Color(white: 0.13), Color(white: 0.23)],
+                                  startPoint: .top, endPoint: .bottom))
+                              .overlay(RoundedRectangle(cornerRadius: radius * 0.75)
+                                  .strokeBorder(Color.white.opacity(pressed ? 0.36 : 0.21), lineWidth: min(0.65, edge)))
+                              .padding(.horizontal, edge)
+                              .padding(.top, edge)
+                              .padding(.bottom, depth)
+                      }
+                      .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(Color.black.opacity(0.86), lineWidth: 0.5))
+                      .shadow(color: .black.opacity(pressed ? 0.18 : 0.42),
+                              radius: min(2.2, width * 0.14), x: min(1, width * 0.07), y: pressed ? 0.5 : min(2.8, lip))
+                  } else {
+                      Rectangle().fill(pressed ? highlight : Color.black)
+                  }
+              }
+
               private func whiteIndex(before n: Int, whites: [Int]) -> Int? { whites.lastIndex(where: { $0 < n }) }
           }
           SWIFT
