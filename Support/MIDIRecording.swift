@@ -30,17 +30,18 @@ struct MIDIRecording {
         for item in sorted {
             let event = item.element
             let kind = event.status & 0xF0
-            guard (kind == 0x90 || kind == 0x80 || kind == 0xB0), event.data1 < 128, event.data2 < 128 else { continue }
+            guard (kind >= 0x80 && kind <= 0xE0), event.data1 < 128, event.data2 < 128 else { continue }
             let ms = UInt32(min(Double(0x0FFFFFFF), (event.seconds * 1000).rounded()))
-            track += vlq(ms - previous) + [event.status, event.data1, event.data2]
+            track += vlq(ms - previous) + [event.status, event.data1]
+            if kind != 0xC0 && kind != 0xD0 { track.append(event.data2) }
             previous = ms
             let key = UInt16(event.status & 0x0F) << 8 | UInt16(event.data1)
             if kind == 0x90 && event.data2 > 0 { held.insert(key) }
             else if kind == 0x80 || kind == 0x90 { held.remove(key) }
-            else if event.data1 == 64 {
+            else if kind == 0xB0 && event.data1 == 64 {
                 if event.data2 > 0 { pedalChannels.insert(event.status & 0x0F) }
                 else { pedalChannels.remove(event.status & 0x0F) }
-            } else if event.data1 == 120 || event.data1 == 123 {
+            } else if kind == 0xB0 && (event.data1 == 120 || event.data1 == 123) {
                 held = held.filter { UInt8($0 >> 8) != (event.status & 0x0F) }
             }
         }
