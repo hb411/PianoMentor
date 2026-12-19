@@ -1919,6 +1919,106 @@ workflows:
               }
           }
           SWIFT
+          cat > PianoMentor/KeyboardProjection.swift <<'SWIFT'
+          import Foundation
+
+          // Shared, deterministic screen-space geometry for rendering and hit-testing.
+          // Coordinates u and v run along and into the keyboard respectively. The front
+          // is full width; the back recedes, and raised black key faces sit above the bed.
+          struct KeyboardProjection {
+              let size: CGSize
+              let degrees: Double
+              let whiteKeyCount: Int
+              var angle: CGFloat { CGFloat(min(55, max(0, degrees)) * .pi / 180) }
+              private var narrowing: CGFloat { 0.29 * sin(angle) }
+              var frontDepth: CGFloat { size.height * 0.18 * sin(angle) }
+              private var idealBlackLift: CGFloat { size.height * 0.12 * sin(angle) }
+              var frontY: CGFloat { size.height - frontDepth }
+              var backY: CGFloat { max(idealBlackLift, frontY - size.height * cos(angle)) }
+              var topDepth: CGFloat { max(0.001, frontY - backY) }
+
+              var blackLift: CGFloat {
+                  guard narrowing > 0, size.width > 0 else { return idealBlackLift }
+                  // On a very wide 88-key view the outer keys slant more. Limit the
+                  // projected rise so their side faces cannot obscure neighbouring keys.
+                  let driftLimit = 0.24 * (1 - narrowing) * size.width / CGFloat(max(1, whiteKeyCount))
+                  return min(idealBlackLift, driftLimit * topDepth / (size.width * 0.5 * narrowing))
+              }
+
+              func width(at v: CGFloat) -> CGFloat {
+                  size.width * (1 - narrowing * (1 - v))
+              }
+              func point(_ u: CGFloat, _ v: CGFloat, lift: CGFloat = 0) -> CGPoint {
+                  CGPoint(x: size.width / 2 + (u - 0.5) * width(at: v),
+                          y: backY + v * topDepth - lift)
+              }
+
+              struct WhiteFaces {
+                  let top: [CGPoint]
+                  let front: [CGPoint]
+              }
+              func whiteFaces(index: Int, count: Int, pressed: Bool = false) -> WhiteFaces {
+                  let left = CGFloat(index) / CGFloat(count), right = CGFloat(index + 1) / CGFloat(count)
+                  let drop = pressed ? min(2.5, frontDepth * 0.35) : 0
+                  let a = point(left, 0), b = point(right, 0)
+                  let c = point(right, 1, lift: -drop), d = point(left, 1, lift: -drop)
+                  return WhiteFaces(top: [a, b, c, d], front: [
+                      d, c, CGPoint(x: c.x, y: size.height), CGPoint(x: d.x, y: size.height)
+                  ])
+              }
+
+              // The top, front and two exposed sides of a single black key.
+              struct BlackFaces {
+                  let top: [CGPoint]
+                  let front: [CGPoint]
+                  let left: [CGPoint]
+                  let right: [CGPoint]
+                  let base: [CGPoint]
+              }
+              func blackFaces(before index: Int, count: Int, pressed: Bool = false) -> BlackFaces {
+                  let l = (CGFloat(index + 1) - 0.31) / CGFloat(count)
+                  let r = (CGFloat(index + 1) + 0.31) / CGFloat(count)
+                  let back = blackLift, front = blackLift * (pressed ? 0.60 : 1)
+                  let a = point(l, 0), b = point(r, 0), c = point(r, 0.62), d = point(l, 0.62)
+                  let aa = point(l, 0, lift: back), bb = point(r, 0, lift: back)
+                  let cc = point(r, 0.62, lift: front), dd = point(l, 0.62, lift: front)
+                  return BlackFaces(top: [aa, bb, cc, dd], front: [dd, cc, c, d],
+                                    left: [aa, dd, d, a], right: [bb, b, c, cc], base: [a, b, c, d])
+              }
+
+              static func contains(_ point: CGPoint, polygon: [CGPoint]) -> Bool {
+                  guard polygon.count >= 3 else { return false }
+                  var sign: CGFloat = 0, area: CGFloat = 0
+                  for i in polygon.indices {
+                      let a = polygon[i], b = polygon[(i + 1) % polygon.count]
+                      area += a.x * b.y - a.y * b.x
+                      let cross = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x)
+                      if abs(cross) < 0.00001 { continue }
+                      if sign == 0 { sign = cross }
+                      else if sign * cross < 0 { return false }
+                  }
+                  // A collapsed face (for example the front at 0 degrees) cannot be tapped.
+                  return abs(area) > 0.00001
+              }
+
+              func note(at p: CGPoint, whites: [Int], blackNotes: [Int]) -> Int? {
+                  guard size.width > 0, size.height > 0, !whites.isEmpty,
+                        p.x >= 0, p.x <= size.width, p.y >= 0, p.y <= size.height else { return nil }
+                  // Black keys overlap white keys. Test the actual visible raised faces first.
+                  for n in blackNotes {
+                      guard let index = whites.lastIndex(where: { $0 < n }) else { continue }
+                      let f = blackFaces(before: index, count: whites.count)
+                      if [f.top, f.front, f.left, f.right].contains(where: { Self.contains(p, polygon: $0) }) { return n }
+                  }
+                  guard p.y >= backY else { return nil }
+                  let v = min(1, max(0, (p.y - backY) / topDepth))
+                  let u = (p.x - size.width / 2) / width(at: v) + 0.5
+                  guard u >= 0, u <= 1 else { return nil }
+                  return whites[min(whites.count - 1, Int(u * CGFloat(whites.count)))]
+              }
+          }
+          SWIFT
+
           cat > PianoMentor/ContentView.swift <<'SWIFT'
           import SwiftUI
           import Combine
@@ -1934,7 +2034,8 @@ workflows:
               @AppStorage("chordOctave") private var chordOctave = 4
               @AppStorage("appearanceMode") private var appearanceMode = 0
               @AppStorage("keyHighlight") private var keyHighlight = 0
-              @AppStorage("keyboardStyle") private var keyboardStyle = 0
+              @AppStorage("keyboardStyle") private var keyboardStyle = 1
+              @AppStorage("keyboardViewingAngle") private var keyboardViewingAngle = 0.0
               @AppStorage("midiInstrumentAliases") private var instrumentAliases = "{}"
               private enum WorkspacePage: String, CaseIterable {
                   case freePlay = "Free Play", chords = "Chords", scales = "Scales", midi = "Music Library", settings = "Settings"
@@ -2789,11 +2890,21 @@ workflows:
                               Text("Dark").tag(2)
                           }
                           VStack(alignment: .leading, spacing: 6) {
-                              Text("Keyboard style")
-                              Picker("Keyboard style", selection: $keyboardStyle) {
+                              Text("Key surfaces")
+                              Picker("Key surfaces", selection: $keyboardStyle) {
                                   Text("Flat").tag(0)
-                                  Text("3D").tag(1)
+                                  Text("Raised").tag(1)
                               }.pickerStyle(.segmented).labelsHidden()
+                          }
+                          VStack(alignment: .leading, spacing: 6) {
+                              HStack {
+                                  Text("Viewing angle")
+                                  Spacer()
+                                  Text(keyboardViewingAngle < 1 ? "Overhead" : "\(Int(keyboardViewingAngle))°")
+                                      .monospacedDigit().foregroundStyle(.secondary)
+                              }
+                              Slider(value: $keyboardViewingAngle, in: 0...55, step: 5)
+                                  .accessibilityLabel("Keyboard viewing angle")
                           }
                           KeyboardRangeSettings()
                           if page == .midi { ScoreZoomBar() }
@@ -3211,6 +3322,7 @@ workflows:
           struct PianoTouchSurface: UIViewRepresentable {
               let whites: [Int]
               let blackNotes: [Int]
+              let viewingAngle: Double
               let down: (Int, TimeInterval) -> Void
               let up: (Int) -> Void
               func makeUIView(context: Context) -> Surface {
@@ -3220,8 +3332,8 @@ workflows:
                   return v
               }
               func updateUIView(_ v: Surface, context: Context) {
-                  if v.whites != whites { v.releaseAll() }
-                  v.whites = whites; v.blackNotes = blackNotes
+                  if v.whites != whites || v.viewingAngle != viewingAngle { v.releaseAll() }
+                  v.whites = whites; v.blackNotes = blackNotes; v.viewingAngle = viewingAngle
                   v.down = down; v.up = up
                   v.enableImmediateTouches()
               }
@@ -3229,6 +3341,7 @@ workflows:
               final class Surface: UIView {
                   var whites: [Int] = []
                   var blackNotes: [Int] = []
+                  var viewingAngle = 0.0
                   var down: ((Int, TimeInterval) -> Void)?
                   var up: ((Int) -> Void)?
                   var held: [ObjectIdentifier: Int] = [:]
@@ -3248,6 +3361,10 @@ workflows:
                   }
                   func note(at p: CGPoint) -> Int? {
                       guard !whites.isEmpty, bounds.width > 0, bounds.contains(p) else { return nil }
+                      if viewingAngle > 0 {
+                          return KeyboardProjection(size: bounds.size, degrees: viewingAngle, whiteKeyCount: whites.count)
+                              .note(at: p, whites: whites, blackNotes: blackNotes)
+                      }
                       let w = bounds.width / CGFloat(whites.count)
                       if p.y < bounds.height * 0.62 {
                           for n in blackNotes {
@@ -3680,7 +3797,9 @@ workflows:
               var onUp: ((Int) -> Void)? = nil
               var allowRangePinch = false
               @AppStorage("keyHighlight") private var keyHighlight = 0
-              @AppStorage("keyboardStyle") private var keyboardStyle = 0
+              @AppStorage("keyboardStyle") private var keyboardStyle = 1
+              @AppStorage("keyboardViewingAngle") private var keyboardViewingAngle = 0.0
+              private var viewingAngle: Double { min(55, max(0, keyboardViewingAngle)) }
               private var highlight: Color { [Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))] }
               @AppStorage("keyboardOctaves") private var keyboardOctaves = 0
               @AppStorage("keyboardStartOctave") private var keyboardStartOctave = 3
@@ -3693,6 +3812,9 @@ workflows:
                       let whites = (start...end).filter { !black.contains($0 % 12) }
                       let w = geo.size.width / CGFloat(whites.count)
                       ZStack(alignment: .topLeading) {
+                          if viewingAngle > 0 {
+                              perspectiveKeyboard(whites: whites, blacks: (start...end).filter { black.contains($0 % 12) })
+                          } else {
                           HStack(spacing: 0) {
                               ForEach(whites, id: \.self) { n in
                                   whiteKey(pressed: activeNotes.contains(n), width: w, height: geo.size.height)
@@ -3712,8 +3834,10 @@ workflows:
                                       .offset(x: CGFloat(wi + 1) * w - w * 0.31)
                               }
                           }
+                          }
                           if let onDown, let onUp {
-                              PianoTouchSurface(whites: whites, blackNotes: (start...end).filter { black.contains($0 % 12) }, down: onDown, up: onUp)
+                              PianoTouchSurface(whites: whites, blackNotes: (start...end).filter { black.contains($0 % 12) },
+                                                viewingAngle: viewingAngle, down: onDown, up: onUp)
                           }
                       }.clipShape(RoundedRectangle(cornerRadius: 8))
                       .gesture(MagnificationGesture().onEnded { value in
@@ -3723,8 +3847,76 @@ workflows:
                       }, including: allowRangePinch ? .all : .none)
                   }
               }
-              // Raised key faces are cosmetic. PianoTouchSurface uses exactly the same geometry
-              // for both styles, including the 62% black-key height and width.
+              // At zero tilt retain Build 58's exact key rendering and original touch mapping.
+              // Tilted viewing uses the same KeyboardProjection in Canvas and PianoTouchSurface.
+              private func perspectiveKeyboard(whites: [Int], blacks: [Int]) -> some View {
+                  Canvas { context, size in
+                      guard !whites.isEmpty, size.width > 0, size.height > 0 else { return }
+                      let p = KeyboardProjection(size: size, degrees: viewingAngle, whiteKeyCount: whites.count)
+                      let count = whites.count
+                      let nominalWidth = size.width / CGFloat(count)
+                      func polygon(_ points: [CGPoint]) -> Path {
+                          var path = Path()
+                          if let first = points.first {
+                              path.move(to: first)
+                              for point in points.dropFirst() { path.addLine(to: point) }
+                              path.closeSubpath()
+                          }
+                          return path
+                      }
+                      func paint(_ points: [CGPoint], colors: [Color], edge: Color = .black.opacity(0.55), line: CGFloat = 0.5) {
+                          guard let minY = points.map(\.y).min(), let maxY = points.map(\.y).max() else { return }
+                          let shape = polygon(points)
+                          if colors.count == 1, let color = colors.first {
+                              context.fill(shape, with: .color(color))
+                          } else {
+                              context.fill(shape, with: .linearGradient(Gradient(colors: colors),
+                                  startPoint: CGPoint(x: 0, y: minY), endPoint: CGPoint(x: 0, y: max(minY + 0.01, maxY))))
+                          }
+                          context.stroke(shape, with: .color(edge), lineWidth: line)
+                      }
+                      let beveled = keyboardStyle == 1
+                      for (i, n) in whites.enumerated() {
+                          let pressed = activeNotes.contains(n)
+                          let faces = p.whiteFaces(index: i, count: count, pressed: pressed)
+                          paint(faces.front, colors: pressed
+                              ? [highlight.opacity(0.92), highlight.opacity(0.7)]
+                              : [Color(white: 0.92), Color(white: 0.66)])
+                          let top: [Color] = pressed
+                              ? [highlight.opacity(0.72), highlight.opacity(0.45), highlight.opacity(0.6)]
+                              : (beveled ? [Color(white: 0.87), .white, Color(white: 0.96)] : [.white])
+                          paint(faces.top, colors: top, edge: .black.opacity(0.65))
+                      }
+                      // Shadows sit on the white key bed; the raised sides and caps are
+                      // drawn separately so the angle reveals real front-key depth.
+                      for n in blacks {
+                          guard let i = whiteIndex(before: n, whites: whites) else { continue }
+                          let f = p.blackFaces(before: i, count: count, pressed: activeNotes.contains(n))
+                          let shadow = f.base.map { CGPoint(x: $0.x + min(1.3, nominalWidth * 0.08), y: $0.y + min(2.0, p.blackLift * 0.26)) }
+                          context.fill(polygon(shadow), with: .color(.black.opacity(0.18)))
+                      }
+                      for n in blacks {
+                          guard let i = whiteIndex(before: n, whites: whites) else { continue }
+                          let pressed = activeNotes.contains(n)
+                          let f = p.blackFaces(before: i, count: count, pressed: pressed)
+                          paint(f.left, colors: [pressed ? highlight.opacity(0.68) : Color(white: 0.08)])
+                          paint(f.right, colors: [pressed ? highlight.opacity(0.55) : Color(white: 0.04)])
+                          paint(f.front, colors: pressed
+                              ? [highlight.opacity(0.92), highlight.opacity(0.64)]
+                              : [Color(white: 0.25), Color(white: 0.07)])
+                          let top: [Color] = pressed
+                              ? [highlight.opacity(0.92), highlight]
+                              : (beveled ? [Color(white: 0.28), Color(white: 0.11), Color(white: 0.24)] : [.black])
+                          paint(f.top, colors: top, edge: .white.opacity(beveled ? 0.16 : 0.04), line: 0.5)
+                      }
+                      for (i, n) in whites.enumerated() where n % 12 == 0 || n == 21 {
+                          let pt = p.point((CGFloat(i) + 0.5) / CGFloat(count), 0.90)
+                          context.draw(Text(n == 21 ? "A0" : "C\(n / 12 - 1)")
+                              .font(.system(size: min(10, nominalWidth * 0.65))).foregroundColor(.black), at: pt)
+                      }
+                  }
+                  .accessibilityLabel("Piano keyboard, angled view")
+              }
               @ViewBuilder private func whiteKey(pressed: Bool, width: CGFloat, height: CGFloat) -> some View {
                   if keyboardStyle == 1 {
                       let lip = min(height * 0.055, max(0.7, min(3.8, width * 0.13)))
@@ -3884,11 +4076,42 @@ workflows:
                   precondition(!MIDIOutputProfilePolicy.usesAcousticRecovery(reportedLabel: "Yamaha PSS-A50"))
                   precondition(!MIDIOutputProfilePolicy.usesAcousticRecovery(reportedLabel: "USB MIDI Interface"))
                   precondition(!MIDIOutputProfilePolicy.usesAcousticRecovery(reportedLabel: "Roland FP-30X"))
-                  print("Scale, score-practice, harmony and routing regression tests passed")
+                  // The exact same geometry supplies the renderer and multitouch hit testing.
+                  for keys in [Array(21...108), Array(48...59), Array(48...71), Array(48...83), Array(48...95)] {
+                      let blacks = keys.filter { [1,3,6,8,10].contains($0 % 12) }
+                      let whites = keys.filter { ![1,3,6,8,10].contains($0 % 12) }
+                      for width in [320.0, 900.0, 1366.0] {
+                          for degrees in stride(from: 0.0, through: 55.0, by: 5.0) {
+                              let p = KeyboardProjection(size: CGSize(width: width, height: 150), degrees: degrees, whiteKeyCount: whites.count)
+                              precondition(p.backY >= 0 && p.topDepth > 0 && p.frontY <= p.size.height)
+                              precondition(p.width(at: 0) <= p.width(at: 1) && p.width(at: 1) == p.size.width)
+                              for (i, n) in whites.enumerated() {
+                                  let u = (CGFloat(i) + 0.5) / CGFloat(whites.count)
+                                  precondition(p.note(at: p.point(u, 0.9), whites: whites, blackNotes: blacks) == n)
+                                  if degrees > 0 {
+                                      let front = CGPoint(x: p.point(u, 1).x, y: (p.frontY + p.size.height) / 2)
+                                      precondition(p.note(at: front, whites: whites, blackNotes: blacks) == n)
+                                  }
+                              }
+                              for n in blacks {
+                                  guard let i = whites.lastIndex(where: { $0 < n }) else { continue }
+                                  let u = CGFloat(i + 1) / CGFloat(whites.count)
+                                  precondition(p.note(at: p.point(u, 0.32, lift: p.blackLift), whites: whites, blackNotes: blacks) == n)
+                                  if degrees > 0 {
+                                      precondition(p.note(at: p.point(u, 0.62, lift: p.blackLift / 2), whites: whites, blackNotes: blacks) == n)
+                                  }
+                              }
+                              if degrees > 0 {
+                                  precondition(p.note(at: CGPoint(x: 0, y: p.backY + p.topDepth * 0.1), whites: whites, blackNotes: blacks) == nil)
+                              }
+                          }
+                      }
+                  }
+                  print("Scale, score-practice, harmony, routing and projected keyboard regression tests passed")
               }
           }
           SWIFT
-          swiftc PianoMentor/ScalePractice.swift PianoMentor/ScorePractice.swift PianoMentor/HarmonyPractice.swift /tmp/ScalePracticeTests.swift -o /tmp/pianomentor-scale-tests
+          swiftc PianoMentor/ScalePractice.swift PianoMentor/ScorePractice.swift PianoMentor/HarmonyPractice.swift PianoMentor/KeyboardProjection.swift /tmp/ScalePracticeTests.swift -o /tmp/pianomentor-scale-tests
           /tmp/pianomentor-scale-tests
           swiftc Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/PlannerTests.swift -o /tmp/pianomentor-regression
           /tmp/pianomentor-regression "PianoMentor/Bach - Prelude in C BWV 846.mid"
