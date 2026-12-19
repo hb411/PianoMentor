@@ -2083,7 +2083,7 @@ workflows:
               @AppStorage("keyboardViewingAngle") private var keyboardViewingAngle = 0.0
               @AppStorage("midiInstrumentAliases") private var instrumentAliases = "{}"
               private enum WorkspacePage: String, CaseIterable {
-                  case freePlay = "Free Play", chords = "Chords", scales = "Scales", midi = "Music Library", settings = "Settings"
+                  case freePlay = "Free Play", chords = "Chords", scales = "Scales", midi = "Music Library", settings = "Settings", practice = "Practice"
                   var symbol: String {
                       switch self {
                       case .freePlay: return "music.note"
@@ -2091,12 +2091,14 @@ workflows:
                       case .chords: return "pianokeys"
                       case .scales: return "music.quarternote.3"
                       case .midi: return "music.note.list"
+                      case .practice: return "slider.horizontal.3"
                       }
                   }
               }
               @State private var page: WorkspacePage = .freePlay
               @State private var sidebarVisible = false
               @State private var settingsVisible = false
+              @State private var practiceVisible = false
               @AppStorage("midiSyncBookmark") private var syncBookmark = Data()
               @AppStorage("midiSyncFolderName") private var syncFolderName = ""
               @State private var syncFingerprints: [String: String] = [:]
@@ -2242,7 +2244,6 @@ workflows:
                   if let data = try? JSONEncoder().encode(names.sorted()), let value = String(data: data, encoding: .utf8) { favoriteMIDIFiles = value }
               }
               @State private var showScorePlayer = false
-              @State private var showScorePractice = false
               @State private var selectedSong: URL?
               @State private var advancedLibrarySettings = false
               @State private var advancedMIDISettings = false
@@ -2262,6 +2263,7 @@ workflows:
                   }
                   showScorePlayer = true
                   settingsVisible = false
+                  practiceVisible = false
                   sidebarVisible = false
               }
               private var songSidebar: some View {
@@ -2451,7 +2453,7 @@ workflows:
               }
               private var songPracticeBar: some View {
                   HStack(spacing: 6) {
-                      Button { showScorePractice = true } label: { Label("Practice", systemImage: "slider.horizontal.3") }
+                      Button { navigate(.practice) } label: { Label("Practice", systemImage: "slider.horizontal.3") }
                           .buttonStyle(.bordered)
                       Button { midi.setLoopStart() } label: { Text("A").font(.caption.bold()) }
                           .buttonStyle(.bordered).disabled(midi.isPlaying)
@@ -2468,40 +2470,48 @@ workflows:
                       if midi.songPracticeHand != .both { Text(midi.songPracticeHand.rawValue).font(.caption) }
                   }.font(.caption)
               }
-              private var songPracticeSheet: some View {
+              private var songPracticePanel: some View {
                   NavigationStack {
                       Form {
-                          Section("Transpose") {
-                              if let song = selectedSong {
-                                  Stepper(value: Binding(get: { midi.songTranspose }, set: { midi.setSongTranspose($0, url: song) }), in: -12...12) {
-                                      Text(midi.songTranspose == 0 ? "Original key" : String(format: "%+d semitones", midi.songTranspose))
-                                  }.disabled(!midi.canChangeSongSettings)
-                                  Button("Original key") { midi.setSongTranspose(0, url: song) }.disabled(!midi.canChangeSongSettings)
+                          if selectedSong == nil || midi.scoreGroups.isEmpty {
+                              Section {
+                                  Text("Choose a song in Music Library to practise.").foregroundStyle(.secondary)
+                                  Button { navigate(.midi) } label: {
+                                      Label("Music Library", systemImage: "music.note.list")
+                                  }
                               }
-                              Text("The original file is not modified. Notes outside MIDI pitch range are omitted.").font(.caption).foregroundStyle(.secondary)
-                          }
-                          Section("Hands") {
-                              if let song = selectedSong {
-                                  Picker("Play", selection: Binding(get: { midi.songPracticeHand }, set: { midi.setSongPracticeHand($0, url: song) })) {
-                                      ForEach(ScorePractice.Hand.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                                  }.pickerStyle(.segmented).disabled(!midi.canChangeSongSettings)
+                          } else {
+                              Section("Transpose") {
+                                  if let song = selectedSong {
+                                      Stepper(value: Binding(get: { midi.songTranspose }, set: { midi.setSongTranspose($0, url: song) }), in: -12...12) {
+                                          Text(midi.songTranspose == 0 ? "Original key" : String(format: "%+d semitones", midi.songTranspose))
+                                      }.disabled(!midi.canChangeSongSettings)
+                                      Button("Original key") { midi.setSongTranspose(0, url: song) }.disabled(!midi.canChangeSongSettings)
+                                  }
+                                  Text("The original file is not modified. Notes outside MIDI pitch range are omitted.").font(.caption).foregroundStyle(.secondary)
                               }
-                              Text("The complete score remains visible. MIDI hand assignments are inferred from tracks, channels or note register.").font(.caption).foregroundStyle(.secondary)
-                          }
-                          if let message = midi.playbackChangeMessage {
-                              Text(message).font(.caption).foregroundStyle(.secondary)
-                          }
-                          Section("Repeat passage") {
-                              Toggle("Continuous repeat", isOn: $midi.songLoopEnabled).disabled(midi.isPlaying)
-                              LabeledContent("A – start", value: midi.loopStartLabel)
-                              LabeledContent("B – end (exclusive)", value: midi.loopEndLabel)
-                              Button("Set A at current cursor") { midi.setLoopStart() }.disabled(midi.isPlaying)
-                              Button("Set B at current cursor") { midi.setLoopEnd() }.disabled(midi.isPlaying || midi.scorePlayheadBeat <= (midi.songLoopStart ?? 0))
-                              Button("Clear markers and repeat") { midi.clearLoop() }.disabled(midi.isPlaying)
-                              Text("Stop and drag the score to a note. Tap A or B in the player to set that boundary. With no markers, repeat the entire piece.").font(.caption).foregroundStyle(.secondary)
+                              Section("Hands") {
+                                  if let song = selectedSong {
+                                      Picker("Play", selection: Binding(get: { midi.songPracticeHand }, set: { midi.setSongPracticeHand($0, url: song) })) {
+                                          ForEach(ScorePractice.Hand.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                                      }.pickerStyle(.segmented).disabled(!midi.canChangeSongSettings)
+                                  }
+                                  Text("The complete score remains visible. MIDI hand assignments are inferred from tracks, channels or note register.").font(.caption).foregroundStyle(.secondary)
+                              }
+                              if let message = midi.playbackChangeMessage {
+                                  Text(message).font(.caption).foregroundStyle(.secondary)
+                              }
+                              Section("Repeat passage") {
+                                  Toggle("Continuous repeat", isOn: $midi.songLoopEnabled).disabled(midi.isPlaying)
+                                  LabeledContent("A – start", value: midi.loopStartLabel)
+                                  LabeledContent("B – end (exclusive)", value: midi.loopEndLabel)
+                                  Button("Set A at current cursor") { midi.setLoopStart() }.disabled(midi.isPlaying)
+                                  Button("Set B at current cursor") { midi.setLoopEnd() }.disabled(midi.isPlaying || midi.scorePlayheadBeat <= (midi.songLoopStart ?? 0))
+                                  Button("Clear markers and repeat") { midi.clearLoop() }.disabled(midi.isPlaying)
+                                  Text("Stop and drag the score to a note. Tap A or B in the player to set that boundary. With no markers, repeat the entire piece.").font(.caption).foregroundStyle(.secondary)
+                              }
                           }
                       }.navigationTitle("Practice").navigationBarTitleDisplayMode(.inline)
-                       .toolbar { Button("Done") { showScorePractice = false } }
                   }
               }
               private var songPreview: some View {
@@ -2515,6 +2525,7 @@ workflows:
                                       Button {
                                           showScorePlayer = false
                                           settingsVisible = false
+                                          practiceVisible = false
                                           sidebarVisible = true
                                       } label: { Label("Library", systemImage: "chevron.left") }
                                   }
@@ -3072,15 +3083,26 @@ workflows:
               }
 
               private func navigate(_ target: WorkspacePage) {
-                  // Settings is a panel, not a new musical workspace. Keep the player alive.
+                  // Practice and Settings are utility panels. Preserve active song playback.
+                  if target == .practice {
+                      if page != .midi { navigate(.midi) }
+                      withAnimation(.easeInOut(duration: 0.2)) {
+                          settingsVisible = false
+                          practiceVisible = true
+                          sidebarVisible = true
+                      }
+                      return
+                  }
                   if target == .settings {
                       withAnimation(.easeInOut(duration: 0.2)) {
                           settingsVisible = true
+                          practiceVisible = false
                           sidebarVisible = true
                       }
                       return
                   }
                   settingsVisible = false
+                  practiceVisible = false
                   if page != target {
                       midi.stopPlayback()
                       if target == .midi {
@@ -3117,12 +3139,14 @@ workflows:
                                       .frame(maxWidth: .infinity, minHeight: 34)
                               }
                               .buttonStyle(.bordered)
-                              .tint((settingsVisible ? item == .settings : page == item) ? Color.accentColor : Color.secondary)
+                              .tint((settingsVisible ? item == .settings : (practiceVisible ? item == .practice : page == item)) ? Color.accentColor : Color.secondary)
                           }
                       }.padding(8)
                       Divider()
                       if settingsVisible {
                           settingsPanel
+                      } else if practiceVisible {
+                          songPracticePanel
                       } else {
                           switch page {
                           case .freePlay: Spacer()
@@ -3130,6 +3154,7 @@ workflows:
                           case .chords: Form { chordControls }
                           case .scales: Form { scaleControls }
                           case .midi: songSidebar
+                          case .practice: songPracticePanel
                           }
                       }
                   }
@@ -3140,7 +3165,7 @@ workflows:
                   case .freePlay, .settings: freePlayPanel
                   case .chords: chordPreview
                   case .scales: scalePreview
-                  case .midi:
+                  case .midi, .practice:
                       songPreview
                   }
               }
@@ -3207,7 +3232,6 @@ workflows:
                           BluetoothMIDIConnector()
                       }
                   }
-                  .sheet(isPresented: $showScorePractice) { songPracticeSheet }
                   .sheet(isPresented: $showDownloadSources) {
                       NavigationStack {
                           List {
