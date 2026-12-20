@@ -25,6 +25,7 @@ workflows:
           set -e
           mkdir -p PianoMentor
           cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift PianoMentor/
+          cp Support/ENSPIRECatalog.swift Support/ENSPIRELibraryView.swift PianoMentor/
           cat > project.yml <<'YAML'
           name: PianoMentor
           options:
@@ -36,6 +37,19 @@ workflows:
               type: application
               platform: iOS
               sources: [PianoMentor]
+              info:
+                path: AppInfo.plist
+                properties:
+                  NSLocalNetworkUsageDescription: "Connect to your Disklavier on the local network to browse built-in songs and control playback."
+                  NSAppTransportSecurity:
+                    NSAllowsLocalNetworking: true
+                    NSExceptionDomains:
+                      "10.0.0.0/8":
+                        NSExceptionAllowsInsecureHTTPLoads: true
+                      "172.16.0.0/12":
+                        NSExceptionAllowsInsecureHTTPLoads: true
+                      "192.168.0.0/16":
+                        NSExceptionAllowsInsecureHTTPLoads: true
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.hb411.PianoMentor
@@ -2106,6 +2120,7 @@ workflows:
               @State private var syncBusy = false
               @State private var choosingSyncFolder = false
               @State private var showDownloadSources = false
+              @State private var showENSPIRELibrary = false
               @State private var downloadAddress = ""
               @State private var downloadBusy = false
               @State private var downloadMessage = ""
@@ -2269,6 +2284,8 @@ workflows:
               private var songSidebar: some View {
                   List {
                       Section("Songs") {
+                          Button { showENSPIRELibrary = true } label: { Label("Disklavier Built-in Songs (preview)", systemImage: "wifi") }
+                              .disabled(midi.isPlaying || midi.isRecordingInput)
                           Button { showDownloadSources = true } label: { Label("Download MIDI Music", systemImage: "arrow.down.circle.fill") }
                           Button { choosingSyncFolder = false; importingMIDI = true } label: { Label("Import Downloads or folder", systemImage: "folder.badge.plus") }
                               .disabled(syncBusy || downloadBusy || midi.isPlaying)
@@ -3233,6 +3250,9 @@ workflows:
                           BluetoothMIDIConnector()
                       }
                   }
+                  .sheet(isPresented: $showENSPIRELibrary) {
+                      ENSPIRELibraryView().environmentObject(midi)
+                  }
                   .sheet(isPresented: $showDownloadSources) {
                       NavigationStack {
                           List {
@@ -4108,6 +4128,8 @@ workflows:
       - name: Run MIDI regression tests
         script: |
           set -e
+          swiftc Support/ENSPIRECatalog.swift Support/ENSPIRECatalogTests.swift -o /tmp/pianomentor-enspire-tests
+          /tmp/pianomentor-enspire-tests
           cat > /tmp/ScalePracticeTests.swift <<'SWIFT'
           import Foundation
           @main struct ScalePracticeTests {
