@@ -607,6 +607,7 @@ workflows:
                               self.held[key] = note
                               self.lastNote = note
                               self.lastVelocity = velocity
+                              self.guideAttack(note)
                           } else {
                               self.inputReleases += 1
                               if self.held.removeValue(forKey: key) == nil { self.inputUnmatchedReleases += 1 }
@@ -738,6 +739,7 @@ workflows:
                   }
                   touchNotes.insert(note)
                   heldTouchNotes = Set(touchNotes.map(Int.init))
+                  if touchUsesLocal { guideAttack(Int(note)) }
               }
               func touchOff(_ note: UInt8) {
                   guard touchNotes.remove(note) != nil else { return }
@@ -782,7 +784,7 @@ workflows:
               // Only the score player has a retained musical clock. Exercises still require
               // a deliberate stop before changing their actual audio route or instrument.
               private var liveSongURL: URL? { isPlaying && activeSongBeat != nil ? practiceSong : nil }
-              var canChangeSongSettings: Bool { !isPlaying || liveSongURL != nil }
+              var canChangeSongSettings: Bool { !isGuiding && (!isPlaying || liveSongURL != nil) }
               @Published private(set) var playbackChangeMessage: String?
 
               private func resumeAfterSettingsChange(_ url: URL?) {
@@ -859,23 +861,87 @@ workflows:
               @Published private(set) var songLoopEnd: Double?
               @Published private(set) var scoreLastBeat = 0.0
               private var practiceSong: URL?
+              private var guidedSession: ScorePractice.Guide?
+              @Published private(set) var isGuiding = false
+              @Published private(set) var guideTarget: Set<Int> = []
+              @Published private(set) var guideMatched: Set<Int> = []
+              @Published private(set) var guideFeedback = ""
+              var scoreKeyboardHands: [Int: Int] {
+                  let pitches = isGuiding ? guideTarget : playbackNotes
+                  guard !pitches.isEmpty, scorePosition >= 0, !scoreGroups.isEmpty else { return [:] }
+                  var result: [Int: Int] = [:]
+                  for i in stride(from: min(scorePosition, scoreGroups.count - 1), through: 0, by: -1) {
+                      for (j, pitch) in scoreGroups[i].enumerated() where pitches.contains(pitch) && result[pitch] == nil {
+                          result[pitch] = scoreHands.indices.contains(i) && scoreHands[i].indices.contains(j) ? scoreHands[i][j] : (pitch < 60 ? 0 : 1)
+                      }
+                      if result.count == pitches.count { break }
+                  }
+                  return result
+              }
+              func startGuide() {
+                  guard !scoreGroups.isEmpty else { return }
+                  let startAt = songAtEnd ? 0 : scorePlayheadBeat
+                  stopPlayback()
+                  let bounds = songLoopEnabled ? ScorePractice.bounds(start: songLoopStart, end: songLoopEnd, lastBeat: scoreLastBeat) : nil
+                  if songLoopEnabled && bounds == nil {
+                      guideFeedback = "Choose a valid A–B range first."
+                      return
+                  }
+                  let steps = ScorePractice.guideSteps(groups: scoreGroups, hands: scoreHands, beats: scoreBeats, hand: songPracticeHand, bounds: bounds)
+                  guard !steps.isEmpty else {
+                      guideFeedback = "No playable notes in this practice selection."
+                      return
+                  }
+                  let beat = ScorePractice.startingBeat(requested: startAt, loop: bounds) ?? startAt
+                  guidedSession = ScorePractice.Guide(steps: steps, startingAt: beat, repeats: songLoopEnabled)
+                  isGuiding = true
+                  updateGuide()
+              }
+              private func updateGuide() {
+                  guard let session = guidedSession else { return }
+                  guard let step = session.current else {
+                      guidedSession = nil
+                      isGuiding = false
+                      guideTarget = []; guideMatched = []
+                      guideFeedback = "Practice complete"
+                      retainSongCursor(scoreLastBeat)
+                      return
+                  }
+                  guideTarget = step.pitches
+                  guideMatched = session.matched
+                  scorePosition = step.index
+                  scorePlayheadBeat = step.beat
+                  selectedSeekBeat = step.beat
+                  guideFeedback = "Play the highlighted notes"
+              }
+              private func guideAttack(_ pitch: Int) {
+                  guard var session = guidedSession, session.attack(pitch) else { return }
+                  guidedSession = session
+                  updateGuide()
+              }
+              private func resetGuide() {
+                  guidedSession = nil
+                  isGuiding = false
+                  guideTarget = []; guideMatched = []
+                  guideFeedback = ""
+              }
               var loopStartLabel: String { songLoopStart.map { String(format: "%.2f", $0 + 1) } ?? "Beginning" }
               var loopEndLabel: String { songLoopEnd.map { String(format: "%.2f", $0 + 1) } ?? "End" }
               func setLoopStart() {
-                  guard !isPlaying else { return }
+                  guard !isPlaying && !isGuiding else { return }
                   songLoopStart = scorePlayheadBeat
                   if let end = songLoopEnd, let start = songLoopStart, end <= start { songLoopEnd = nil }
                   songLoopEnabled = true
               }
               func setLoopEnd() {
-                  guard !isPlaying else { return }
+                  guard !isPlaying && !isGuiding else { return }
                   let start = songLoopStart ?? 0
                   guard scorePlayheadBeat > start else { status = "Choose a loop end after the start"; return }
                   songLoopEnd = scorePlayheadBeat
                   songLoopEnabled = true
               }
               func clearLoop() {
-                  guard !isPlaying else { return }
+                  guard !isPlaying && !isGuiding else { return }
                   songLoopEnabled = false
                   songLoopStart = nil; songLoopEnd = nil
               }
@@ -980,7 +1046,7 @@ workflows:
                   if resume { resumeSong(url) }
               }
               func resumeSong(_ url: URL) {
-                  guard !isPlaying else { return }
+                  guard !isPlaying && !isGuiding else { return }
                   playbackChangeMessage = nil
                   if hasPreparedSong(url), !songLoopEnabled,
                      let beat = selectedSeekBeat, beat >= scoreLastBeat {
@@ -1414,6 +1480,7 @@ workflows:
               @Published var lastPlaybackNotes: Set<Int> = []
 
               func stopPlayback() {
+                  resetGuide()
                   if let beat = activeSongBeat {
                       retainSongCursor(beat)
                       resumeHeldNotes = true
@@ -1843,6 +1910,45 @@ workflows:
                   let start: Double
                   let end: Double
               }
+              struct GuideStep {
+                  let index: Int
+                  let beat: Double
+                  let pitches: Set<Int>
+              }
+              struct Guide {
+                  let steps: [GuideStep]
+                  let repeats: Bool
+                  private(set) var cursor: Int
+                  private(set) var matched: Set<Int> = []
+                  var current: GuideStep? { steps.indices.contains(cursor) ? steps[cursor] : nil }
+                  init(steps: [GuideStep], startingAt beat: Double, repeats: Bool) {
+                      self.steps = steps
+                      self.repeats = repeats
+                      self.cursor = steps.firstIndex { $0.beat >= beat - 0.00000001 } ?? (repeats && !steps.isEmpty ? 0 : steps.count)
+                  }
+                  @discardableResult mutating func attack(_ note: Int) -> Bool {
+                      guard let step = current, step.pitches.contains(note), !matched.contains(note) else { return false }
+                      matched.insert(note)
+                      if matched == step.pitches {
+                          cursor += 1
+                          if cursor == steps.count && repeats { cursor = 0 }
+                          matched.removeAll()
+                      }
+                      return true
+                  }
+              }
+              static func guideSteps(groups: [[Int]], hands: [[Int]], beats: [Double], hand: Hand, bounds: Bounds?) -> [GuideStep] {
+                  groups.indices.compactMap { i in
+                      guard beats.indices.contains(i) else { return nil }
+                      let beat = beats[i]
+                      if let bounds, beat < bounds.start - 0.00000001 || beat >= bounds.end { return nil }
+                      let pitches = Set(groups[i].enumerated().compactMap { j, pitch -> Int? in
+                          let h = hands.indices.contains(i) && hands[i].indices.contains(j) ? hands[i][j] : (pitch < 60 ? 0 : 1)
+                          return (21...108).contains(pitch) && hand.includes(h) ? pitch : nil
+                      })
+                      return pitches.isEmpty ? nil : GuideStep(index: i, beat: beat, pitches: pitches)
+                  }
+              }
               static func pitch(_ note: UInt8, transpose: Int) -> UInt8? {
                   guard (-12...12).contains(transpose) else { return nil }
                   let value = Int(note) + transpose
@@ -2245,6 +2351,7 @@ workflows:
               }
               @State private var showScorePlayer = false
               @State private var selectedSong: URL?
+              @AppStorage("showScoreHandColors") private var showScoreHandColors = false
               @State private var advancedLibrarySettings = false
               @State private var advancedMIDISettings = false
               @State private var showingBluetoothMIDI = false
@@ -2432,13 +2539,13 @@ workflows:
                               if !compact { Text("Play") }
                           }
                       }.accessibilityLabel("Play")
-                          .disabled(midi.isPlaying || selectedSong == nil || midi.scoreGroups.isEmpty || midi.songAtEnd)
+                          .disabled(midi.isPlaying || midi.isGuiding || selectedSong == nil || midi.scoreGroups.isEmpty || midi.songAtEnd)
                       Button { midi.pauseSong() } label: {
                           HStack(spacing: 4) {
                               Image(systemName: "pause.fill")
                               if !compact { Text("Pause") }
                           }
-                      }.accessibilityLabel("Pause").disabled(!midi.isPlaying)
+                      }.accessibilityLabel("Pause").disabled(!midi.isPlaying && !midi.isGuiding)
                       Button { midi.rewindSong() } label: {
                           Image(systemName: "backward.end.fill")
                       }.accessibilityLabel("Return to beginning")
@@ -2455,15 +2562,21 @@ workflows:
                   HStack(spacing: 6) {
                       Button { navigate(.practice) } label: { Label("Practice", systemImage: "slider.horizontal.3") }
                           .buttonStyle(.bordered)
+                      Button {
+                          if midi.isGuiding { midi.pauseSong() } else { midi.startGuide() }
+                      } label: {
+                          Label(midi.isGuiding ? "End guide" : "Wait for Me", systemImage: midi.isGuiding ? "stop.circle" : "hand.tap")
+                      }.buttonStyle(.bordered).tint(midi.isGuiding ? .orange : .blue)
+                          .disabled(midi.isPlaying)
                       Button { midi.setLoopStart() } label: { Text("A").font(.caption.bold()) }
-                          .buttonStyle(.bordered).disabled(midi.isPlaying)
+                          .buttonStyle(.bordered).disabled(midi.isPlaying || midi.isGuiding)
                           .accessibilityLabel("Set loop start at cursor")
                       Button { midi.setLoopEnd() } label: { Text("B").font(.caption.bold()) }
-                          .buttonStyle(.bordered).disabled(midi.isPlaying || midi.scorePlayheadBeat <= (midi.songLoopStart ?? 0))
+                          .buttonStyle(.bordered).disabled(midi.isPlaying || midi.isGuiding || midi.scorePlayheadBeat <= (midi.songLoopStart ?? 0))
                           .accessibilityLabel("Set loop end at cursor")
                       Button { midi.songLoopEnabled.toggle() } label: {
                           Image(systemName: "repeat").foregroundStyle(midi.songLoopEnabled ? Color.accentColor : Color.secondary)
-                      }.buttonStyle(.bordered).disabled(midi.isPlaying)
+                      }.buttonStyle(.bordered).disabled(midi.isPlaying || midi.isGuiding)
                        .accessibilityLabel(midi.songLoopEnabled ? "Disable loop" : "Enable loop")
                       Spacer(minLength: 0)
                       if midi.songTranspose != 0 { Text(String(format: "%+d", midi.songTranspose)).font(.caption.monospacedDigit()) }
@@ -2481,6 +2594,14 @@ workflows:
                                   }
                               }
                           } else {
+                              Section("Wait for Me") {
+                                  Button(midi.isGuiding ? "End guided practice" : "Start guided practice") {
+                                      if midi.isGuiding { midi.pauseSong() } else { midi.startGuide() }
+                                  }.disabled(midi.isPlaying)
+                                  Text("Play each highlighted note or chord on your connected MIDI keyboard. The score waits until every required pitch has been played. With internal audio selected, you can practise on the touchscreen too.")
+                                      .font(.caption).foregroundStyle(.secondary)
+                                  if !midi.guideFeedback.isEmpty { Text(midi.guideFeedback).font(.caption.bold()) }
+                              }
                               Section("Transpose") {
                                   if let song = selectedSong {
                                       Stepper(value: Binding(get: { midi.songTranspose }, set: { midi.setSongTranspose($0, url: song) }), in: -12...12) {
@@ -2496,18 +2617,25 @@ workflows:
                                           ForEach(ScorePractice.Hand.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                                       }.pickerStyle(.segmented).disabled(!midi.canChangeSongSettings)
                                   }
+                                  Toggle("Color-code score and keyboard by hand", isOn: $showScoreHandColors)
+                                  if showScoreHandColors {
+                                      HStack {
+                                          Label("Left hand", systemImage: "circle.fill").foregroundStyle(.orange)
+                                          Label("Right hand", systemImage: "circle.fill").foregroundStyle(.blue)
+                                      }.font(.caption)
+                                  }
                                   Text("The complete score remains visible. MIDI hand assignments are inferred from tracks, channels or note register.").font(.caption).foregroundStyle(.secondary)
                               }
                               if let message = midi.playbackChangeMessage {
                                   Text(message).font(.caption).foregroundStyle(.secondary)
                               }
                               Section("Repeat passage") {
-                                  Toggle("Continuous repeat", isOn: $midi.songLoopEnabled).disabled(midi.isPlaying)
+                                  Toggle("Continuous repeat", isOn: $midi.songLoopEnabled).disabled(midi.isPlaying || midi.isGuiding)
                                   LabeledContent("A – start", value: midi.loopStartLabel)
                                   LabeledContent("B – end (exclusive)", value: midi.loopEndLabel)
-                                  Button("Set A at current cursor") { midi.setLoopStart() }.disabled(midi.isPlaying)
-                                  Button("Set B at current cursor") { midi.setLoopEnd() }.disabled(midi.isPlaying || midi.scorePlayheadBeat <= (midi.songLoopStart ?? 0))
-                                  Button("Clear markers and repeat") { midi.clearLoop() }.disabled(midi.isPlaying)
+                                  Button("Set A at current cursor") { midi.setLoopStart() }.disabled(midi.isPlaying || midi.isGuiding)
+                                  Button("Set B at current cursor") { midi.setLoopEnd() }.disabled(midi.isPlaying || midi.isGuiding || midi.scorePlayheadBeat <= (midi.songLoopStart ?? 0))
+                                  Button("Clear markers and repeat") { midi.clearLoop() }.disabled(midi.isPlaying || midi.isGuiding)
                                   Text("Stop and drag the score to a note. Tap A or B in the player to set that boundary. With no markers, repeat the entire piece.").font(.caption).foregroundStyle(.secondary)
                               }
                           }
@@ -2543,6 +2671,12 @@ workflows:
                                   Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                               }
                               if !midi.scoreGroups.isEmpty { songPracticeBar }
+                              if !midi.guideFeedback.isEmpty {
+                                  Text(midi.isGuiding ? "Next: " + midi.guideTarget.subtracting(midi.guideMatched).sorted().map { noteName($0) }.joined(separator: " – ") : midi.guideFeedback)
+                                      .font(compact ? .subheadline.weight(.semibold) : .headline)
+                                      .foregroundStyle(midi.isGuiding ? Color.blue : Color.secondary)
+                                      .lineLimit(1).minimumScaleFactor(0.5)
+                              }
                               HStack(spacing: 6) {
                                   Spacer(minLength: 0)
                                   Text(chordName(midi.playbackNotes) ?? "—")
@@ -2560,7 +2694,7 @@ workflows:
                               } else {
                                   SongCursorStaff(groups: midi.scoreGroups, durations: midi.scoreDurations, position: midi.scorePosition,
                                       beats: midi.scoreBeats, hands: midi.scoreHands, measures: midi.scoreMeasures, guides: midi.scoreGuides,
-                                      playhead: midi.scorePlayheadBeat, activeNotes: midi.playbackNotes, meter: midi.scoreMeter,
+                                      playhead: midi.scorePlayheadBeat, activeNotes: midi.isGuiding ? midi.guideTarget : midi.playbackNotes, meter: midi.scoreMeter,
                                       onScrubStart: { midi.beginScoreScrub() },
                                       onScrub: { midi.previewScoreSeek($0) },
                                       onScrubEnd: { midi.endScoreScrub(song) })
@@ -2568,7 +2702,13 @@ workflows:
                                       .frame(maxWidth: .infinity, maxHeight: .infinity)
                                   ScoreZoomBar()
                                   KeyboardRangeBar()
-                                  KeyboardView(activeNotes: midi.playbackNotes, allowRangePinch: true)
+                                  KeyboardView(activeNotes: midi.isGuiding ? midi.guideTarget : midi.playbackNotes,
+                                      onDown: midi.localAudio ? { note, timestamp in
+                                          if midi.isGuiding { midi.touchOn(UInt8(note), timestamp: timestamp) }
+                                      } : nil,
+                                      onUp: midi.localAudio ? { midi.touchOff(UInt8($0)) } : nil,
+                                      allowRangePinch: true,
+                                      handColors: showScoreHandColors ? midi.scoreKeyboardHands : [:])
                                       .frame(height: keyHeight)
                               }
                               if !showScorePlayer {
@@ -3515,6 +3655,7 @@ workflows:
               let onScrub: (Double) -> Void
               let onScrubEnd: () -> Void
               @State private var dragScroll: CGFloat?
+              @AppStorage("showScoreHandColors") private var showHandColors = false
               @AppStorage("scoreZoom") private var zoom = 1.0
               private var zoomScale: CGFloat { CGFloat(min(1.25, max(0.50, zoom))) }
               private let scoreMargin: CGFloat = 66
@@ -3611,7 +3752,10 @@ workflows:
                       for i in visible {
                           for (n, pitch) in groups[i].enumerated() where (21...108).contains(pitch) {
                               let h = hand(i, n, pitch: pitch)
-                              let color: Color = currentGroup[pitch] == i ? .blue : (i <= position ? .secondary.opacity(0.55) : .primary)
+                              let handColor: Color = h == 0 ? .orange : .blue
+                              let color: Color = showHandColors
+                                  ? (currentGroup[pitch] == i ? handColor : (i <= position ? handColor.opacity(0.4) : handColor.opacity(0.86)))
+                                  : (currentGroup[pitch] == i ? .blue : (i <= position ? .secondary.opacity(0.55) : .primary))
                               glyphs.append(Glyph(group: i, pitch: pitch, hand: h, beat: beats[i], duration: duration(i,n), x: x(beats[i]), y: y(degree(pitch)), color: color))
                           }
                       }
@@ -3883,6 +4027,11 @@ workflows:
               // Separate focus notes allow live touchscreen playing and a scale's full
               // preview to remain stable while following external or sounding notes.
               var followNotes: Set<Int>? = nil
+              var handColors: [Int: Int] = [:]
+              private func tint(for pitch: Int) -> Color {
+                  guard let hand = handColors[pitch] else { return highlight }
+                  return hand == 0 ? .orange : .blue
+              }
               @AppStorage("keyHighlight") private var keyHighlight = 0
               @AppStorage("keyboardStyle") private var keyboardStyle = 1
               @AppStorage("keyboardViewingAngle") private var keyboardViewingAngle = 0.0
@@ -3914,7 +4063,7 @@ workflows:
                           } else {
                           HStack(spacing: 0) {
                               ForEach(whites, id: \.self) { n in
-                                  whiteKey(pressed: activeNotes.contains(n), width: w, height: geo.size.height)
+                                  whiteKey(pressed: activeNotes.contains(n), width: w, height: geo.size.height, tint: tint(for: n))
                                       .overlay(alignment: .bottom) {
                                           if n % 12 == 0 || n == 21 {
                                               Text(n == 21 ? "A0" : "C\(n / 12 - 1)")
@@ -3926,7 +4075,7 @@ workflows:
                           }
                           ForEach(start...end, id: \.self) { n in
                               if black.contains(n % 12), let wi = whiteIndex(before: n, whites: whites) {
-                                  blackKey(pressed: activeNotes.contains(n), width: w * 0.62, height: geo.size.height * 0.62)
+                                  blackKey(pressed: activeNotes.contains(n), width: w * 0.62, height: geo.size.height * 0.62, tint: tint(for: n))
                                       .frame(width: w * 0.62, height: geo.size.height * 0.62)
                                       .offset(x: CGFloat(wi + 1) * w - w * 0.31)
                               }
@@ -3979,6 +4128,7 @@ workflows:
                       let beveled = keyboardStyle == 1
                       for (i, n) in whites.enumerated() {
                           let pressed = activeNotes.contains(n)
+                          let highlight = tint(for: n)
                           let faces = p.whiteFaces(index: i, count: count, pressed: pressed)
                           paint(faces.front, colors: pressed
                               ? [highlight.opacity(0.92), highlight.opacity(0.7)]
@@ -3999,6 +4149,7 @@ workflows:
                       for n in blacks {
                           guard let i = whiteIndex(before: n, whites: whites) else { continue }
                           let pressed = activeNotes.contains(n)
+                          let highlight = tint(for: n)
                           let f = p.blackFaces(before: i, count: count, pressed: pressed)
                           paint(f.left, colors: [pressed ? highlight.opacity(0.68) : Color(white: 0.08)])
                           paint(f.right, colors: [pressed ? highlight.opacity(0.55) : Color(white: 0.04)])
@@ -4018,7 +4169,8 @@ workflows:
                   }
                   .accessibilityLabel("Piano keyboard, angled view")
               }
-              @ViewBuilder private func whiteKey(pressed: Bool, width: CGFloat, height: CGFloat) -> some View {
+              @ViewBuilder private func whiteKey(pressed: Bool, width: CGFloat, height: CGFloat, tint: Color) -> some View {
+                  let highlight = tint
                   if keyboardStyle == 1 {
                       let lip = min(height * 0.055, max(0.7, min(3.8, width * 0.13)))
                       let depth = pressed ? lip * 0.42 : lip
@@ -4044,7 +4196,8 @@ workflows:
                   }
               }
 
-              @ViewBuilder private func blackKey(pressed: Bool, width: CGFloat, height: CGFloat) -> some View {
+              @ViewBuilder private func blackKey(pressed: Bool, width: CGFloat, height: CGFloat, tint: Color) -> some View {
+                  let highlight = tint
                   if keyboardStyle == 1 {
                       let edge = min(1.4, width * 0.11)
                       let lip = min(height * 0.105, max(0.8, min(4.5, width * 0.34)))
@@ -4230,7 +4383,20 @@ workflows:
                       }
                   }
                   precondition(KeyboardRange.following(current: 3, octaves: 0, notes: [21, 108]) == 3)
-                  print("Scale, score-practice, harmony, routing, projected keyboard and auto-follow regression tests passed")
+                  let guidedSteps = ScorePractice.guideSteps(groups: [[48, 60, 64], [60], [48], [67]], hands: [[0, 1, 1], [1], [0], [1]], beats: [0, 1, 2, 3], hand: .both, bounds: nil)
+                  precondition(guidedSteps.count == 4 && guidedSteps[0].pitches == Set([48,60,64]))
+                  var guide = ScorePractice.Guide(steps: guidedSteps, startingAt: 0, repeats: false)
+                  precondition(!guide.attack(61) && guide.current?.index == 0)
+                  precondition(guide.attack(60) && !guide.attack(60) && guide.matched == Set([60]))
+                  precondition(guide.attack(48) && guide.attack(64) && guide.current?.index == 1 && guide.matched.isEmpty)
+                  precondition(guide.attack(60) && guide.current?.index == 2)
+                  precondition(guide.attack(48) && guide.attack(67) && guide.current == nil)
+                  let loop = ScorePractice.Bounds(start: 0, end: 3)
+                  let right = ScorePractice.guideSteps(groups: [[48,60,64], [60], [48], [67]], hands: [[0,1,1], [1], [0], [1]], beats: [0,1,2,3], hand: .right, bounds: loop)
+                  precondition(right.count == 2 && right[0].pitches == Set([60,64]))
+                  var repeatGuide = ScorePractice.Guide(steps: right, startingAt: 1, repeats: true)
+                  precondition(repeatGuide.current?.index == 1 && repeatGuide.attack(60) && repeatGuide.current?.index == 0)
+                  print("Scale, score-practice, guided practice, harmony, routing, projected keyboard and auto-follow regression tests passed")
               }
           }
           SWIFT
