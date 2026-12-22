@@ -297,6 +297,51 @@ workflows:
           import AudioToolbox
           import Darwin
 
+          private final class PracticeClick {
+              private var normal: AVAudioPlayer?
+              private var accented: AVAudioPlayer?
+              private static func wave(frequency: Double) -> Data {
+                  let sampleRate = 22_050, frames = 1_100
+                  var data = Data()
+                  func ascii(_ text: String) { data.append(contentsOf: text.utf8) }
+                  func u16(_ n: UInt16) {
+                      data.append(UInt8(n & 255)); data.append(UInt8(n >> 8))
+                  }
+                  func u32(_ n: UInt32) {
+                      for shift in stride(from: 0, to: 32, by: 8) { data.append(UInt8((n >> shift) & 255)) }
+                  }
+                  ascii("RIFF"); u32(UInt32(36 + frames * 2)); ascii("WAVEfmt "); u32(16)
+                  u16(1); u16(1); u32(UInt32(sampleRate)); u32(UInt32(sampleRate * 2)); u16(2); u16(16)
+                  ascii("data"); u32(UInt32(frames * 2))
+                  for i in 0..<frames {
+                      let t = Double(i) / Double(sampleRate)
+                      let gain = min(1, Double(i) / 30) * exp(-t * 95)
+                      let value = Int16(12_000 * gain * sin(2 * Double.pi * frequency * t))
+                      u16(UInt16(bitPattern: value))
+                  }
+                  return data
+              }
+              func prepare() -> Bool {
+                  if normal != nil && accented != nil { return true }
+                  do {
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback)
+                      try session.setActive(true)
+                      let n = try AVAudioPlayer(data: Self.wave(frequency: 990))
+                      let a = try AVAudioPlayer(data: Self.wave(frequency: 1_480))
+                      n.volume = 0.45; a.volume = 0.65
+                      n.prepareToPlay(); a.prepareToPlay()
+                      normal = n; accented = a
+                      return true
+                  } catch { return false }
+              }
+              func sound(accent: Bool) {
+                  guard let player = accent ? accented : normal else { return }
+                  player.stop(); player.currentTime = 0; player.play()
+              }
+              func stop() { normal?.stop(); accented?.stop() }
+          }
+
           final class MIDIManager: ObservableObject {
               @Published var activeNotes: Set<Int> = []
               private var held: [UInt64: Int] = [:]
@@ -789,7 +834,7 @@ workflows:
 
               private func resumeAfterSettingsChange(_ url: URL?) {
                   guard let url else { return }
-                  resumeSong(url)
+                  resumeSong(url, countIn: false)
                   if !isPlaying { playbackChangeMessage = status }
               }
 
@@ -854,6 +899,14 @@ workflows:
               }
 
               @Published var songTempo = 1.0
+              @Published var songMetronome = false
+              @Published var songCountIn = false
+              @Published private(set) var countInRemaining = 0
+              @Published var progressiveTempoEnabled = false
+              @Published var progressiveTempoTarget = 1.0
+              @Published var progressiveTempoStep = 0.05
+              @Published private(set) var scoreFingerSuggestions: [[Int: Int]] = []
+              private let practiceClick = PracticeClick()
               @Published private(set) var songTranspose = 0
               @Published private(set) var songPracticeHand: ScorePractice.Hand = .both
               @Published var songLoopEnabled = false
@@ -1043,9 +1096,9 @@ workflows:
               func endScoreScrub(_ url: URL) {
                   let resume = resumeAfterScrub
                   resumeAfterScrub = false
-                  if resume { resumeSong(url) }
+                  if resume { resumeSong(url, countIn: false) }
               }
-              func resumeSong(_ url: URL) {
+              func resumeSong(_ url: URL, countIn: Bool = true) {
                   guard !isPlaying && !isGuiding else { return }
                   playbackChangeMessage = nil
                   if hasPreparedSong(url), !songLoopEnabled,
@@ -1053,7 +1106,7 @@ workflows:
                       status = "End of piece. Return to beginning or drag the score."
                       return
                   }
-                  playSong(url, fromBeat: selectedSeekBeat, resumeHeld: resumeHeldNotes)
+                  playSong(url, fromBeat: selectedSeekBeat, resumeHeld: resumeHeldNotes, countIn: countIn)
               }
               func pauseSong() { stopPlayback() }
               func prepareSong(_ url: URL) {
@@ -1061,7 +1114,7 @@ workflows:
                   playSong(url, prepareOnly: true)
               }
 
-              func playSong(_ url: URL, fromBeat: Double? = nil, prepareOnly: Bool = false, resumeHeld: Bool = false) {
+              func playSong(_ url: URL, fromBeat: Double? = nil, prepareOnly: Bool = false, resumeHeld: Bool = false, countIn: Bool = false) {
                   stopPlayback()
                   resumeHeldNotes = false
                   if practiceSong != url {
@@ -1082,7 +1135,7 @@ workflows:
                   scoreDurations = []
                   scorePosition = -1
                   scorePlayheadBeat = 0
-                  scoreBeats = []; scoreMeasures = []; scoreGuides = []; scoreHands = []
+                  scoreBeats = []; scoreMeasures = []; scoreGuides = []; scoreHands = []; scoreFingerSuggestions = []
                   let local = localAudio
                   let dest = selectedDestination ?? MIDIGetDestination(0)
                   if !prepareOnly {
@@ -1159,6 +1212,7 @@ workflows:
                               notationHands[time]?[pitch] ?? (pitch < 60 ? 0 : 1)
                           }
                       }
+                      scoreFingerSuggestions = ScorePractice.fingerSuggestions(groups: scoreGroups, hands: scoreHands)
                   }
                   if prepareOnly {
                       loadNotation()
@@ -1308,6 +1362,13 @@ workflows:
                   var counts: [UInt16: Int] = [:]
                   var pedalValues: [UInt8: UInt8] = [:]
                   isPlaying = true
+                  let practiceMeters = song.meters.map { ScorePractice.PracticeMeter(beat: $0.beat, numerator: $0.numerator, denominator: $0.denominator) }
+                  let useMetronome = self.songMetronome
+                  let useCountIn = countIn && self.songCountIn
+                  let clicksReady = (useMetronome || useCountIn) && self.practiceClick.prepare()
+                  if (useMetronome || useCountIn) && !clicksReady { self.playbackChangeMessage = "Click sound unavailable; playback will continue." }
+                  let pulses = useMetronome ? ScorePractice.pulses(meters: practiceMeters, from: requestedBeat ?? 0, through: loop?.end ?? lastBeat) : []
+                  var pulseIndex = 0
                   let physicalLimits = flatten && mechanicalMinimumHold ? ScoreTiming.physicalLimits(events: timeline, hold: mechanicalHoldSeconds, gap: recoveryGap) : [:]
                   var realAttacks: [UInt8: Double] = [:], realReleases: [UInt8: Double] = [:]
                   // Keep Build 47's prepared acoustic event order, but let hold and
@@ -1320,6 +1381,14 @@ workflows:
                   func publishProgress(_ time: Double) {
                       let beat = visualBeat(time)
                       self.activeSongBeat = beat
+                      var latestPulse: ScorePractice.Pulse?
+                      while pulseIndex < pulses.count && pulses[pulseIndex].beat <= beat + 0.000001 {
+                          latestPulse = pulses[pulseIndex]; pulseIndex += 1
+                      }
+                      // Avoid a burst of missed clicks when a mechanical note needs extra recovery.
+                      if clicksReady, let pulse = latestPulse, beat - pulse.beat <= 0.15 {
+                          self.practiceClick.sound(accent: pulse.accent)
+                      }
                       let now = ProcessInfo.processInfo.systemUptime
                       // Limit cursor-only redraws to 30 Hz so Canvas rendering does
                       // not compete with the attack scheduler at high tempos.
@@ -1433,8 +1502,14 @@ workflows:
                                   let rest = max(0, (loopEndTime ?? cutoff * speed) / speed - cutoff) / rate
                                   DispatchQueue.main.asyncAfter(deadline: .now() + rest) { [weak self] in
                                       guard let self, generation == self.playbackGeneration else { return }
-                                      if self.songLoopEnabled { self.playSong(url, fromBeat: loop.start) }
-                                      else { self.stopPlayback() }
+                                      if self.songLoopEnabled {
+                                          // Only a completely traversed loop earns a tempo increase.
+                                          // Resuming in the middle must not automatically speed up the piece.
+                                          if self.progressiveTempoEnabled, abs((requestedBeat ?? 0) - loop.start) < 0.000001 {
+                                              self.songTempo = ScorePractice.increasedTempo(current: self.songTempo, target: self.progressiveTempoTarget, step: self.progressiveTempoStep)
+                                          }
+                                          self.playSong(url, fromBeat: loop.start)
+                                      } else { self.stopPlayback() }
                                   }
                               } else {
                                   self.activeSongBeat = lastBeat
@@ -1457,12 +1532,42 @@ workflows:
                       waitForGroup(i, remaining: adjusted)
                   }
                   let firstWait = seekIndex == nil ? max(0, timeline[0].0) : max(0, timeline[0].0 - startTime / speed)
-                  if local { waitForGroup(0, remaining: firstWait) }
+                  func launchPlayback() {
+                      guard generation == self.playbackGeneration else { return }
+                      self.countInRemaining = 0
+                      if useMetronome { publishProgress(startTime / speed) }
+                      waitForGroup(0, remaining: firstWait)
+                  }
+                  func startCountIn() {
+                      guard generation == self.playbackGeneration else { return }
+                      guard useCountIn else { launchPlayback(); return }
+                      let beat = requestedBeat ?? 0
+                      let meter = ScorePractice.practiceMeter(practiceMeters, at: beat)
+                      // Use the local tempo slope, not a difference crossing a tempo change.
+                      let anchorIndex = song.anchors.lastIndex(where: { $0.beat <= beat }) ?? 0
+                      var quarter = 0.5
+                      if song.anchors.count >= 2 {
+                          let a = song.anchors[min(anchorIndex, song.anchors.count - 2)]
+                          let b = song.anchors[min(anchorIndex, song.anchors.count - 2) + 1]
+                          if b.beat > a.beat { quarter = (b.seconds - a.seconds) / (b.beat - a.beat) }
+                      }
+                      let interval = min(4, max(0.10, quarter * meter.pulseLength / speed))
+                      let total = min(32, meter.pulses)
+                      func count(_ remaining: Int) {
+                          guard generation == self.playbackGeneration else { return }
+                          guard remaining > 0 else { launchPlayback(); return }
+                          self.countInRemaining = remaining
+                          if clicksReady { self.practiceClick.sound(accent: remaining == total) }
+                          DispatchQueue.main.asyncAfter(deadline: .now() + interval) { count(remaining - 1) }
+                      }
+                      count(total)
+                  }
+                  if local { startCountIn() }
                   else {
                       // Score startup only: allow pedal/reset messages and key recovery to settle.
                       DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                           guard generation == self.playbackGeneration else { return }
-                          waitForGroup(0, remaining: firstWait)
+                          startCountIn()
                       }
                   }
               }
@@ -1480,6 +1585,8 @@ workflows:
               @Published var lastPlaybackNotes: Set<Int> = []
 
               func stopPlayback() {
+                  practiceClick.stop()
+                  countInRemaining = 0
                   resetGuide()
                   if let beat = activeSongBeat {
                       retainSongCursor(beat)
@@ -1909,6 +2016,89 @@ workflows:
               struct Bounds {
                   let start: Double
                   let end: Double
+              }
+              struct PracticeMeter {
+                  let beat: Double
+                  let numerator: Int
+                  let denominator: Int
+                  var compound: Bool { numerator >= 6 && numerator % 3 == 0 && denominator == 8 }
+                  var pulses: Int { max(1, compound ? numerator / 3 : numerator) }
+                  var pulseLength: Double { Double(compound ? 12 : 4) / Double(max(1, denominator)) }
+              }
+              struct Pulse {
+                  let beat: Double
+                  let accent: Bool
+              }
+              static func practiceMeter(_ meters: [PracticeMeter], at beat: Double) -> PracticeMeter {
+                  meters.last(where: { $0.beat <= beat + 0.000001 }) ?? PracticeMeter(beat: 0, numerator: 4, denominator: 4)
+              }
+              static func pulses(meters: [PracticeMeter], from start: Double, through end: Double) -> [Pulse] {
+                  guard start.isFinite, end.isFinite, end > start else { return [] }
+                  let ordered = meters.isEmpty ? [PracticeMeter(beat: 0, numerator: 4, denominator: 4)] : meters
+                  var output: [Pulse] = []
+                  for (i, meter) in ordered.enumerated() {
+                      let limit = min(end, i + 1 < ordered.count ? ordered[i+1].beat : end)
+                      let step = meter.pulseLength
+                      guard step.isFinite, step > 0, limit > max(start, meter.beat) else { continue }
+                      let firstPulse = max(0, ceil((start - meter.beat) / step - 0.000001))
+                      guard firstPulse.isFinite, firstPulse < Double(Int.max) else { continue }
+                      var n = Int(firstPulse)
+                      while output.count < 100_000 {
+                          let beat = meter.beat + Double(n) * step
+                          if beat >= limit - 0.000001 { break }
+                          output.append(Pulse(beat: beat, accent: n % meter.pulses == 0))
+                          if n == Int.max { break }
+                          n += 1
+                      }
+                  }
+                  return output
+              }
+              static func increasedTempo(current: Double, target: Double, step: Double) -> Double {
+                  guard current.isFinite, target.isFinite, step.isFinite, step > 0 else { return current }
+                  return max(current, min(min(2, max(0.25, target)), current + step))
+              }
+              // Show conservative, editable-by-the-player suggestions, not a published fingering edition.
+              // Single notes follow a simple five-finger pattern; wide or oversized chords are omitted.
+              static func fingerSuggestions(groups: [[Int]], hands: [[Int]]) -> [[Int: Int]] {
+                  var prior: [Int: (pitch: Int, finger: Int)] = [:]
+                  return groups.enumerated().map { i, group in
+                      var result: [Int: Int] = [:]
+                      for h in 0...1 {
+                          let pitches = group.enumerated().compactMap { j, pitch -> Int? in
+                              let assigned = hands.indices.contains(i) && hands[i].indices.contains(j) ? hands[i][j] : (pitch < 60 ? 0 : 1)
+                              return assigned == h ? pitch : nil
+                          }.sorted()
+                          guard let first = pitches.first, let last = pitches.last else { continue }
+                          if pitches.count == 1 {
+                              var finger = 3
+                              if let previous = prior[h] {
+                                  let delta = first - previous.pitch
+                                  if delta == 0 { finger = previous.finger }
+                                  else if abs(delta) <= 5 {
+                                      let direction = delta > 0 ? 1 : -1
+                                      let next = previous.finger + direction * (h == 1 ? 1 : -1)
+                                      finger = (1...5).contains(next) ? next : (next > 5 ? 2 : 4)
+                                  }
+                              }
+                              if [1,3,6,8,10].contains(first % 12) && finger == 1 { finger = 2 }
+                              result[first] = finger
+                              prior[h] = (first, finger)
+                          } else {
+                              prior.removeValue(forKey: h)
+                              guard pitches.count <= 5, last - first <= 12, Set(pitches).count == pitches.count else { continue }
+                              let fingers: [Int]
+                              switch pitches.count {
+                              case 2: fingers = last - first >= 7 ? [1,5] : [1,3]
+                              case 3: fingers = [1,3,5]
+                              case 4: fingers = [1,2,3,5]
+                              default: fingers = [1,2,3,4,5]
+                              }
+                              let assigned = h == 0 ? Array(fingers.reversed()) : fingers
+                              for (pitch, finger) in zip(pitches, assigned) { result[pitch] = finger }
+                          }
+                      }
+                      return result
+                  }
               }
               struct GuideStep {
                   let index: Int
@@ -2352,6 +2542,7 @@ workflows:
               @State private var showScorePlayer = false
               @State private var selectedSong: URL?
               @AppStorage("showScoreHandColors") private var showScoreHandColors = false
+              @AppStorage("showPracticeFingerings") private var showPracticeFingerings = false
               @State private var advancedLibrarySettings = false
               @State private var advancedMIDISettings = false
               @State private var showingBluetoothMIDI = false
@@ -2554,6 +2745,7 @@ workflows:
                       Text("Tempo")
                       Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
                           .accessibilityLabel("Playback tempo")
+                          .disabled(midi.countInRemaining > 0)
                       Text("\(Int(midi.songTempo * 100))%").monospacedDigit()
                       if !compact { Text(midi.pedalDown ? "Pedal down" : "Pedal up").foregroundStyle(midi.pedalDown ? Color.blue : Color.secondary) }
                   }.buttonStyle(.bordered).font(compact ? .caption : .body)
@@ -2601,6 +2793,28 @@ workflows:
                                   Text("Play each highlighted note or chord on your connected MIDI keyboard. The score waits until every required pitch has been played. With internal audio selected, you can practise on the touchscreen too.")
                                       .font(.caption).foregroundStyle(.secondary)
                                   if !midi.guideFeedback.isEmpty { Text(midi.guideFeedback).font(.caption.bold()) }
+                              }
+                              Section("Rhythm and tempo") {
+                                  Toggle("Metronome", isOn: $midi.songMetronome)
+                                  Toggle("One-bar count-in", isOn: $midi.songCountIn)
+                                  Text("Clicks play on this device, not through MIDI. Follow the score's tempo and meter; count-in precedes the Play button's start.")
+                                      .font(.caption).foregroundStyle(.secondary)
+                                  Toggle("Increase tempo after each full repeat", isOn: $midi.progressiveTempoEnabled)
+                                  if midi.progressiveTempoEnabled {
+                                      Stepper(value: $midi.progressiveTempoStep, in: 0.05...0.20, step: 0.05) {
+                                          Text("Increase: \(Int((midi.progressiveTempoStep * 100).rounded()))%")
+                                      }
+                                      Stepper(value: $midi.progressiveTempoTarget, in: 0.25...2.0, step: 0.05) {
+                                          Text("Target: \(Int((midi.progressiveTempoTarget * 100).rounded()))%")
+                                      }
+                                      Text("Enable continuous repeat below. Begin at a comfortable tempo; only a full A–B pass increases speed, up to your target.")
+                                          .font(.caption).foregroundStyle(.secondary)
+                                  }
+                              }.disabled(midi.isPlaying || midi.isGuiding)
+                              Section("Fingering") {
+                                  Toggle("Show suggested fingers", isOn: $showPracticeFingerings)
+                                  Text("Numbers 1–5 mean thumb to little finger. These are simple inferred suggestions, not authoritative fingerings, and some wide chords are omitted.")
+                                      .font(.caption).foregroundStyle(.secondary)
                               }
                               Section("Transpose") {
                                   if let song = selectedSong {
@@ -2667,10 +2881,32 @@ workflows:
                                   }
                               }
                               songTransport(compact: compact)
+                              if midi.countInRemaining > 0 {
+                                  Label("Ready · \(midi.countInRemaining)", systemImage: "metronome")
+                                      .font(.headline).foregroundStyle(.orange).accessibilityLabel("Count-in \(midi.countInRemaining)")
+                              }
                               if let message = midi.playbackChangeMessage {
                                   Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                               }
                               if !midi.scoreGroups.isEmpty { songPracticeBar }
+                              if showPracticeFingerings, !midi.scoreGroups.isEmpty {
+                                  let next = (midi.isPlaying || midi.isGuiding) ? midi.scorePosition : ScorePractice.resumeIndex(beats: midi.scoreBeats, at: midi.scorePlayheadBeat)
+                                  let index = min(midi.scoreGroups.count - 1, max(0, next))
+                                  if midi.scoreFingerSuggestions.indices.contains(index) {
+                                      let fingers = midi.scoreFingerSuggestions[index]
+                                      let notes = midi.isGuiding ? midi.guideTarget.sorted() : midi.scoreGroups[index]
+                                      let suggestions = notes.compactMap { pitch -> String? in
+                                          guard let finger = fingers[pitch] else { return nil }
+                                          let noteIndex = midi.scoreGroups[index].firstIndex(of: pitch) ?? 0
+                                          let left = midi.scoreHands.indices.contains(index) && midi.scoreHands[index].indices.contains(noteIndex) ? midi.scoreHands[index][noteIndex] == 0 : pitch < 60
+                                          return (left ? "L " : "R ") + noteName(pitch) + ": " + String(finger)
+                                      }
+                                      if !suggestions.isEmpty {
+                                          Text("Fingers: " + suggestions.joined(separator: "  ·  "))
+                                              .font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.6)
+                                      }
+                                  }
+                              }
                               if !midi.guideFeedback.isEmpty {
                                   Text(midi.isGuiding ? "Next: " + midi.guideTarget.subtracting(midi.guideMatched).sorted().map { noteName($0) }.joined(separator: " – ") : midi.guideFeedback)
                                       .font(compact ? .subheadline.weight(.semibold) : .headline)
@@ -4396,7 +4632,22 @@ workflows:
                   precondition(right.count == 2 && right[0].pitches == Set([60,64]))
                   var repeatGuide = ScorePractice.Guide(steps: right, startingAt: 1, repeats: true)
                   precondition(repeatGuide.current?.index == 1 && repeatGuide.attack(60) && repeatGuide.current?.index == 0)
-                  print("Scale, score-practice, guided practice, harmony, routing, projected keyboard and auto-follow regression tests passed")
+                  let meters = [ScorePractice.PracticeMeter(beat: 0, numerator: 4, denominator: 4),
+                                ScorePractice.PracticeMeter(beat: 8, numerator: 6, denominator: 8)]
+                  let pulses = ScorePractice.pulses(meters: meters, from: 6.0, through: 11)
+                  precondition(pulses.map { $0.beat } == [6,7,8,9.5])
+                  precondition(pulses.map { $0.accent } == [false,false,true,false])
+                  precondition(ScorePractice.practiceMeter(meters, at: 9).pulses == 2)
+                  precondition(ScorePractice.pulses(meters: meters, from: 6.5, through: 8).map { $0.beat } == [7])
+                  precondition(abs(ScorePractice.increasedTempo(current: 0.5, target: 1, step: 0.05) - 0.55) < 0.000001)
+                  precondition(ScorePractice.increasedTempo(current: 0.98, target: 1, step: 0.05) == 1)
+                  precondition(ScorePractice.increasedTempo(current: 1.1, target: 1, step: 0.05) == 1.1)
+                  let fingers = ScorePractice.fingerSuggestions(groups: [[48,52,55,60,64,67],[62],[62],[36,55,72]],
+                      hands: [[0,0,0,1,1,1],[1],[1],[0,0,0]])
+                  precondition(fingers[0][48] == 5 && fingers[0][55] == 1 && fingers[0][60] == 1 && fingers[0][67] == 5)
+                  precondition(fingers[1][62] == fingers[2][62] && fingers[3].isEmpty)
+                  precondition(fingers.flatMap { $0.values }.allSatisfy { (1...5).contains($0) })
+                  print("Scale, score-practice, guided practice, metronome grid, tempo progression, finger suggestions, harmony, routing, projected keyboard and auto-follow regression tests passed")
               }
           }
           SWIFT
