@@ -1810,9 +1810,79 @@ workflows:
                   let data = try Data(contentsOf: url)
                   return try store(data, filename: url.lastPathComponent, into: destination).added
               }
-              struct SavedFile {
+              struct SavedFile: Sendable {
                   let url: URL
                   let added: Bool
+              }
+              struct ImportSummary: Sendable {
+                  var files: [SavedFile] = []
+                  var failures: [String] = []
+                  var added: Int { files.filter(\.added).count }
+                  var existing: Int { files.count - added }
+                  var message: String {
+                      if files.isEmpty {
+                          return failures.isEmpty ? "No MIDI files found. Download .mid or .midi files first, or unzip a music collection in Files." : "No MIDI files imported."
+                      }
+                      var parts: [String] = []
+                      if added > 0 { parts.append("\(added) new " + (added == 1 ? "piece" : "pieces") + " added") }
+                      if existing > 0 { parts.append("\(existing) already in your library") }
+                      if !failures.isEmpty { parts.append("\(failures.count) could not be imported") }
+                      return parts.joined(separator: " · ")
+                  }
+              }
+              static func importSelections(_ urls: [URL], into destination: URL = MIDILibraryStore.folder) -> ImportSummary {
+                  var result = ImportSummary()
+                  let fm = FileManager.default
+                  let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+                  func save(_ file: URL) throws -> SavedFile {
+                      let values = try file.resourceValues(forKeys: Set(keys))
+                      guard values.isRegularFile == true, values.isSymbolicLink != true else { throw problem("Choose a regular MIDI file") }
+                      if let bytes = values.fileSize, bytes > 32 * 1024 * 1024 { throw problem("MIDI file exceeds 32 MB") }
+                      // Coordinate the read so an iCloud/file-provider item can become available.
+                      var coordinationError: NSError?
+                      var saved: Result<SavedFile, Error>?
+                      NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: file, options: .withoutChanges, error: &coordinationError) { coordinated in
+                          saved = Result { try store(Data(contentsOf: coordinated), filename: file.lastPathComponent, into: destination) }
+                      }
+                      if let coordinationError { throw coordinationError }
+                      guard let saved else { throw problem("Could not read the file") }
+                      return try saved.get()
+                  }
+                  func add(_ file: URL) {
+                      do {
+                          result.files.append(try save(file))
+                      } catch {
+                          result.failures.append(file.lastPathComponent + ": " + error.localizedDescription)
+                      }
+                  }
+                  for url in urls {
+                      let access = url.startAccessingSecurityScopedResource()
+                      defer { if access { url.stopAccessingSecurityScopedResource() } }
+                      do {
+                          let values = try url.resourceValues(forKeys: Set(keys))
+                          if values.isDirectory == true && values.isSymbolicLink != true {
+                              var traversalFailures: [String] = []
+                              guard let entries = fm.enumerator(at: url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { file, error in
+                                  traversalFailures.append(file.lastPathComponent + ": " + error.localizedDescription)
+                                  return true
+                              }) else { throw problem("Cannot open this folder") }
+                              for case let file as URL in entries {
+                                  if (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                                      entries.skipDescendants()
+                                      continue
+                                  }
+                                  guard ["mid", "midi"].contains(file.pathExtension.lowercased()) else { continue }
+                                  add(file)
+                              }
+                              result.failures.append(contentsOf: traversalFailures)
+                          } else {
+                              add(url)
+                          }
+                      } catch {
+                          result.failures.append(url.lastPathComponent + ": " + error.localizedDescription)
+                      }
+                  }
+                  return result
               }
               static func store(_ data: Data, filename: String, into destination: URL = MIDILibraryStore.folder) throws -> SavedFile {
                   let basename = (filename as NSString).lastPathComponent
@@ -2400,7 +2470,18 @@ workflows:
               @State private var syncFingerprints: [String: String] = [:]
               @State private var syncMessage = ""
               @State private var syncBusy = false
-              @State private var choosingSyncFolder = false
+              private enum ImportMode { case files, folder, linkedFolder }
+              @State private var importMode: ImportMode = .files
+              @State private var importBusy = false
+              @State private var importMessage = ""
+              private var libraryBusy: Bool { importBusy || importingMIDI || syncBusy || downloadBusy || midi.isPlaying }
+              private func startImport(_ mode: ImportMode) {
+                  guard !libraryBusy else { return }
+                  importMode = mode
+                  importMessage = ""
+                  importError = ""
+                  importingMIDI = true
+              }
               @State private var showDownloadSources = false
               @State private var downloadAddress = ""
               @State private var downloadBusy = false
@@ -2454,7 +2535,7 @@ workflows:
                   selectedPlaylist = ""
               }
               private func downloadMIDI() {
-                  guard !downloadBusy, !syncBusy, !midi.isPlaying else { return }
+                  guard !libraryBusy else { return }
                   let address = downloadAddress
                   downloadBusy = true
                   downloadMessage = "Downloading…"
@@ -2494,10 +2575,32 @@ workflows:
                       $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
                   }
               }
-              private func importSong(_ url: URL) throws {
-                  let access = url.startAccessingSecurityScopedResource()
-                  defer { if access { url.stopAccessingSecurityScopedResource() } }
-                  try MIDILibraryStore.copy(url)
+              private func importSelected(_ chosen: [URL]) {
+                  guard !chosen.isEmpty else { return }
+                  importBusy = true
+                  importError = ""
+                  importMessage = "Importing MIDI files…"
+                  Task {
+                      let result = await Task.detached(priority: .userInitiated) {
+                          MIDILibraryStore.importSelections(chosen)
+                      }.value
+                      refreshSongs()
+                      importMessage = result.message
+                      importError = result.failures.prefix(3).joined(separator: "\n")
+                      if result.failures.count > 3 { importError += "\n…and \(result.failures.count - 3) more." }
+                      importBusy = false
+                      if !result.files.isEmpty {
+                          songSearch = ""
+                          selectedPlaylist = ""
+                          favoritesOnly = false
+                          if page == .midi, !midi.isPlaying, result.files.count == 1, result.failures.isEmpty, let file = result.files.first {
+                              openSong(file.url)
+                          } else if page == .midi, selectedSong == nil, !midi.isPlaying, let song = result.files.first?.url {
+                              selectedSong = song
+                              midi.prepareSong(song)
+                          }
+                      }
+                  }
               }
               private func connectSyncFolder(_ url: URL) throws {
                   guard url.startAccessingSecurityScopedResource() else { throw MIDILibraryStore.problem("Unable to access the selected folder") }
@@ -2508,7 +2611,7 @@ workflows:
                   synchronizeFolder()
               }
               private func synchronizeFolder() {
-                  guard !syncBookmark.isEmpty, !syncBusy, !downloadBusy, !midi.isPlaying else { return }
+                  guard !syncBookmark.isEmpty, !libraryBusy else { return }
                   syncBusy = true
                   let bookmark = syncBookmark, previous = syncFingerprints
                   Task {
@@ -2568,25 +2671,31 @@ workflows:
                   List {
                       Section("Songs") {
                           Button { showDownloadSources = true } label: { Label("Download MIDI Music", systemImage: "arrow.down.circle.fill") }
-                          Button { choosingSyncFolder = false; importingMIDI = true } label: { Label("Import Downloads or folder", systemImage: "folder.badge.plus") }
-                              .disabled(syncBusy || downloadBusy || midi.isPlaying)
+                          Button { startImport(.files) } label: { Label("Import MIDI files", systemImage: "doc.badge.plus") }
+                              .disabled(libraryBusy)
+                          Button { startImport(.folder) } label: { Label("Import entire folder", systemImage: "folder.badge.plus") }
+                              .disabled(libraryBusy)
+                          Text("Choose downloaded MIDI files from Files, or a folder of pieces. Unzip ZIP collections in Files first.")
+                              .font(.caption).foregroundStyle(.secondary)
                           if syncBookmark.isEmpty {
-                              Button { choosingSyncFolder = true; importingMIDI = true } label: { Label("Link iCloud / Files folder", systemImage: "folder.badge.gearshape") }
-                                  .disabled(syncBusy || downloadBusy || midi.isPlaying)
+                              Button { startImport(.linkedFolder) } label: { Label("Link a download folder", systemImage: "folder.badge.gearshape") }
+                                  .disabled(libraryBusy)
                           } else {
                               Label(syncFolderName, systemImage: "folder").font(.caption)
                               if !syncMessage.isEmpty { Text(syncMessage).font(.caption).foregroundStyle(.secondary) }
                               Button { synchronizeFolder() } label: { Label(syncBusy ? "Checking folder…" : "Sync new MIDI files", systemImage: "arrow.clockwise") }
-                                  .disabled(syncBusy || downloadBusy || midi.isPlaying)
+                                  .disabled(libraryBusy)
                               Menu("Linked folder options") {
-                                  Button("Change folder") { choosingSyncFolder = true; importingMIDI = true }
+                                  Button("Change folder") { startImport(.linkedFolder) }
                                   Button("Disconnect folder", role: .destructive) {
                                       syncBookmark = Data(); syncFolderName = ""; syncFingerprints = [:]; syncMessage = ""
                                   }
-                              }.disabled(syncBusy || downloadBusy || midi.isPlaying)
+                              }.disabled(libraryBusy)
                           }
                           Text("\(importedSongs.count) songs · offline library").font(.caption).foregroundStyle(.secondary)
-                          if !importError.isEmpty { Text(importError).foregroundStyle(.red) }
+                          if importBusy { ProgressView("Importing…") }
+                          if !importMessage.isEmpty { Text(importMessage).font(.caption).foregroundStyle(.secondary) }
+                          if !importError.isEmpty { Text(importError).font(.caption).foregroundStyle(.red) }
                           HStack {
                               Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                               TextField("Search songs", text: $songSearch)
@@ -3621,21 +3730,27 @@ workflows:
                                       .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                                   Button { downloadMIDI() } label: {
                                       if downloadBusy { ProgressView() } else { Label("Download and open", systemImage: "arrow.down.circle.fill") }
-                                  }.disabled(downloadAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || downloadBusy || syncBusy || midi.isPlaying)
+                                  }.disabled(downloadAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || libraryBusy)
                                   if !downloadMessage.isEmpty { Text(downloadMessage).font(.caption).foregroundStyle(.secondary) }
                                   Text("Paste a direct HTTPS link to a MIDI file you are permitted to download, not a web page. The piece is saved to your offline library.").font(.caption).foregroundStyle(.secondary)
                               }
-                              Section("Save and import") {
-                                  Text("Download a .mid or .midi file in Safari. Return here and tap Import Downloads. Choose Recents or Browse → Downloads (iCloud Drive or On My iPad). PianoMentor keeps a permanent offline copy.")
-                                  Button { showDownloadSources = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { choosingSyncFolder = false; importingMIDI = true } } label: { Label("Import Downloads", systemImage: "folder.badge.plus") }.disabled(syncBusy || downloadBusy || midi.isPlaying)
-                                  Text("Check the license for each recording or arrangement.")
-                                      .font(.caption).foregroundStyle(.secondary)
-                                  Button("Link a download folder") {
+                              Section("Already downloaded?") {
+                                  Text("In Safari, download the MIDI file. In Files, look under Downloads or Recents. If you have a ZIP collection, tap the ZIP in Files to extract it first.")
+                                      .font(.caption)
+                                  Button {
                                       showDownloadSources = false
-                                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                          choosingSyncFolder = true; importingMIDI = true
-                                      }
-                                  }.disabled(syncBusy || downloadBusy || midi.isPlaying)
+                                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { startImport(.files) }
+                                  } label: { Label("Import MIDI files", systemImage: "doc.badge.plus") }.disabled(libraryBusy)
+                                  Button {
+                                      showDownloadSources = false
+                                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { startImport(.folder) }
+                                  } label: { Label("Import entire folder", systemImage: "folder.badge.plus") }.disabled(libraryBusy)
+                                  Button("Link a download folder for automatic import") {
+                                      showDownloadSources = false
+                                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { startImport(.linkedFolder) }
+                                  }.disabled(libraryBusy)
+                                  Text("Imported pieces stay in your offline library. Check the license for each recording or arrangement.")
+                                      .font(.caption).foregroundStyle(.secondary)
                               }
                           }
                           .navigationTitle("Download MIDI Music")
@@ -3643,48 +3758,19 @@ workflows:
                           .toolbar { Button("Done") { showDownloadSources = false }.disabled(downloadBusy) }
                       }.interactiveDismissDisabled(downloadBusy)
                   }
-                  .fileImporter(isPresented: $importingMIDI, allowedContentTypes: choosingSyncFolder ? [.folder] : [.midi, .folder], allowsMultipleSelection: !choosingSyncFolder) { result in
-                          do {
-                              importError = ""
-                              if choosingSyncFolder {
-                                  defer { choosingSyncFolder = false }
-                                  if let folder = try result.get().first { try connectSyncFolder(folder) }
-                                  return
-                              }
-                              var failures: [String] = []
-                              let oldSongs = Set(importedSongs)
-                              let chosen = try result.get()
-                              for url in chosen {
-                                  let access = url.startAccessingSecurityScopedResource()
-                                  defer { if access { url.stopAccessingSecurityScopedResource() } }
-                                  do {
-                                      let values = try url.resourceValues(forKeys: [.isDirectoryKey])
-                                      if values.isDirectory == true {
-                                          guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
-                                              throw NSError(domain: "PianoMentor", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot open MIDI folder"])
-                                          }
-                                          for case let file as URL in entries {
-                                              guard ["mid", "midi"].contains(file.pathExtension.lowercased()),
-                                                    (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                                              do { try importSong(file) }
-                                              catch { failures.append(file.lastPathComponent + ": " + error.localizedDescription) }
-                                          }
-                                      } else { try importSong(url) }
-                                  } catch { failures.append(url.lastPathComponent + ": " + error.localizedDescription) }
-                              }
-                              refreshSongs()
-                              let added = importedSongs.filter { !oldSongs.contains($0) }
-                              if failures.isEmpty, added.count == 1, let song = added.first {
-                                  openSong(song)
-                              } else if failures.isEmpty, chosen.count == 1, let existing = importedSongs.first(where: { $0.lastPathComponent == chosen[0].lastPathComponent }) {
-                                  openSong(existing)
-                              } else if selectedSong == nil, let first = importedSongs.first {
-                                  selectedSong = first
-                                  midi.prepareSong(first)
-                              }
-                              importError = failures.joined(separator: "\n")
-                          } catch { importError = error.localizedDescription }
+                  .fileImporter(isPresented: $importingMIDI, allowedContentTypes: importMode == .files ? [.midi] : [.folder], allowsMultipleSelection: importMode == .files) { result in
+                      do {
+                          importError = ""
+                          let chosen = try result.get()
+                          if importMode == .linkedFolder {
+                              if let folder = chosen.first { try connectSyncFolder(folder) }
+                          } else {
+                              importSelected(chosen)
+                          }
+                      } catch {
+                          importError = error.localizedDescription
                       }
+                  }
                   .alert("New playlist", isPresented: $creatingPlaylist) {
                       TextField("Playlist name", text: $newPlaylistName)
                       Button("Create") { createPlaylist() }
@@ -4741,7 +4827,24 @@ workflows:
                   let invalid = one.appendingPathComponent("Invalid.mid")
                   try Data([0,1,2]).write(to: invalid)
                   do { _ = try MIDILibraryStore.copy(invalid, into: library); fatalError("Invalid MIDI accepted") } catch { }
-                  print("Production reader and offline import: formats 0/1, running status, two tracks, crossing hands, initial onsets, note durations, tempo changes, CC64, duplicate and invalid-file checks, Bach validated")
+                  let nested = one.appendingPathComponent("Nested", isDirectory: true)
+                  try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+                  let additional = nested.appendingPathComponent("Other.MIDI")
+                  try FileManager.default.copyItem(at: second, to: additional)
+                  try Data("not music".utf8).write(to: nested.appendingPathComponent("Notes.txt"))
+                  let empty = scratch.appendingPathComponent("Empty", isDirectory: true)
+                  try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+                  let noMusic = MIDILibraryStore.importSelections([empty], into: library)
+                  precondition(noMusic.files.isEmpty && noMusic.failures.isEmpty && noMusic.message.hasPrefix("No MIDI files found"))
+                  let folderImport = MIDILibraryStore.importSelections([one], into: library)
+                  precondition(folderImport.added == 1 && folderImport.existing == 1 && folderImport.failures.count == 1)
+                  precondition(folderImport.message.contains("1 new piece") && folderImport.message.contains("1 already"))
+                  let repeatImport = MIDILibraryStore.importSelections([one], into: library)
+                  precondition(repeatImport.added == 0 && repeatImport.existing == 2 && repeatImport.failures.count == 1)
+                  let originalBytes = try Data(contentsOf: additional)
+                  let expectedBytes = try Data(contentsOf: second)
+                  precondition(originalBytes == expectedBytes)
+                  print("Production reader and offline import: formats 0/1, nested folder, duplicate and invalid-file checks, empty-folder feedback, Bach validated")
               }
           }
           SWIFT
