@@ -2891,7 +2891,7 @@ workflows:
                       syncFingerprints = result.fingerprints
                       syncMessage = result.message
                       if result.added > 0 || importedSongs.isEmpty { refreshSongs() }
-                      if page == .midi, selectedSong == nil, !midi.isPlaying, let song = importedSongs.first {
+                      if nativeSelection == nil, page == .midi, selectedSong == nil, !midi.isPlaying, let song = importedSongs.first {
                           selectedSong = song
                           midi.prepareSong(song)
                       }
