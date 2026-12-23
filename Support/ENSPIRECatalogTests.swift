@@ -44,6 +44,17 @@ import Foundation
         precondition(after.since(before) == .init(packets: 40, sensing: 34, attacks: 0, releases: 0, sustain: 6))
         precondition(before.since(after) == nil)
         precondition((before + .init(attacks: 3, releases: 3)).since(before)?.attacks == 3)
-        print("ENSPIRE catalogue and input evidence fixtures passed")
+        let local = ENSPIRECatalog.ipv4Number("10.0.0.20")!
+        let addresses = ENSPIRECatalog.discoveryAddresses(local: local, mask: 0xFFFFFF00, preferred: "10.0.0.4")
+        precondition(addresses.count == 253 && addresses.first == "10.0.0.4")
+        precondition(addresses.contains("10.0.0.6") && !addresses.contains("10.0.0.20") && !addresses.contains("10.0.0.255"))
+        let small = ENSPIRECatalog.discoveryAddresses(local: ENSPIRECatalog.ipv4Number("192.168.3.160")!, mask: 0xFFFFFF80, preferred: nil)
+        precondition(small.count == 125 && small.first == "192.168.3.129" && small.last == "192.168.3.254")
+        precondition(ENSPIRECatalog.discoveryAddresses(local: ENSPIRECatalog.ipv4Number("8.8.8.8")!, mask: 0xFFFFFF00, preferred: nil).isEmpty)
+        let routing = try ENSPIRECatalog.decodeMIDIRouting(Data(#"{"system":{"password":"secret"},"midi":{"midi_out_port":"usb","midi_out_type":"keyboard","kbd_out_ch":1}}"#.utf8))
+        precondition(routing == "Port: usb · Mode: keyboard · Channel: 1")
+        let settingsURL = try piano.endpoint(.midiSettings)
+        precondition(settingsURL.absoluteString == "http://192.168.1.25/ctrl/settings.json")
+        print("ENSPIRE catalogue, discovery, routing and input evidence fixtures passed")
     }
 }
