@@ -362,3 +362,48 @@ struct ENSPIREInputEvidence: Equatable {
         "\(attacks) note on · \(releases) note off · \(sustain) CC64 · \(sensing) FE · \(packets) packets"
     }
 }
+
+
+// Native visualization consumes each decoded note-on independently of held-key
+// snapshots. A note that is released in the same MIDI packet still appears.
+struct ENSPIREVisualAttack: Equatable {
+    let source: UInt32
+    let channel: Int
+    let pitch: Int
+    let onset: Double
+    let receivedAt: Double
+}
+struct ENSPIREVisualHistory: Equatable {
+    private(set) var bySource: [UInt32: [ENSPIREVisualAttack]] = [:]
+
+    mutating func record(_ attacks: [ENSPIREVisualAttack]) {
+        for attack in attacks where (21...108).contains(attack.pitch) && attack.onset.isFinite && attack.receivedAt.isFinite {
+            bySource[attack.source, default: []].append(attack)
+            if let count = bySource[attack.source]?.count, count > 128 {
+                bySource[attack.source]?.removeFirst(count - 128)
+            }
+        }
+    }
+    mutating func retainSources(_ sources: Set<UInt32>) {
+        bySource = bySource.filter { sources.contains($0.key) }
+    }
+    func attacks(sources: Set<UInt32>, since: Double) -> [ENSPIREVisualAttack] {
+        let eligible = sources.flatMap { bySource[$0, default: []] }
+            .filter { $0.receivedAt >= since }
+            .sorted { a, b in
+                if a.onset != b.onset { return a.onset < b.onset }
+                if a.receivedAt != b.receivedAt { return a.receivedAt < b.receivedAt }
+                if a.source != b.source { return a.source < b.source }
+                return a.pitch < b.pitch
+            }
+        return Array(eligible.suffix(128))
+    }
+    static func visiblePitches(held: Set<Int>, attacks: [ENSPIREVisualAttack], now: Double,
+                               minimumFlash: Double = 0.18) -> Set<Int> {
+        // Key highlights linger briefly to make even extremely short attacks
+        // visible on a display; no note is sent to any MIDI destination.
+        let flashed = attacks.filter { now >= $0.receivedAt && now - $0.receivedAt <= minimumFlash }
+            .map(\.pitch)
+        return Set(held.union(flashed).filter { (21...108).contains($0) })
+    }
+}
