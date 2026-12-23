@@ -138,9 +138,6 @@ struct ENSPIREPlayerView: View {
         guard unambiguous else { return [] }
         return ENSPIREVisualHistory.visiblePitches(held: midi.activeNotes, attacks: attacks, now: now)
     }
-    private var filteredCatalogue: [ENSPIRECatalog.Song] {
-        catalogueSearch.isEmpty ? catalogue : catalogue.filter { $0.title.localizedCaseInsensitiveContains(catalogueSearch) }
-    }
     private var lastAttack: ENSPIREVisualAttack? { receivedAttacks.max { $0.receivedAt < $1.receivedAt } }
     private func pitchName(_ pitch: Int) -> String {
         let names = ["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"]
@@ -259,26 +256,12 @@ struct ENSPIREPlayerView: View {
             }
         }) {
             NavigationStack {
-                List {
-                    if catalogueLoading { ProgressView("Reading Yamaha songs…") }
-                    if !catalogueError.isEmpty {
-                        Text(catalogueError).font(.caption).foregroundStyle(.secondary)
-                        Button("Try again") { loadCatalogue() }
+                ENSPIRESongBrowserList(songs: catalogue, selectedID: selection.song.id,
+                    search: $catalogueSearch, loading: catalogueLoading, error: catalogueError,
+                    onRetry: loadCatalogue) { song in
+                        pendingSong = song
+                        showYamahaBrowser = false
                     }
-                    ForEach(filteredCatalogue) { song in
-                        Button {
-                            pendingSong = song
-                            showYamahaBrowser = false
-                        } label: {
-                            HStack {
-                                Text(song.title).foregroundStyle(.primary)
-                                Spacer()
-                                if song.id == selection.song.id { Image(systemName: "checkmark") }
-                            }
-                        }
-                    }
-                }
-                .searchable(text: $catalogueSearch, prompt: "Search Yamaha songs")
                 .navigationTitle("Yamaha music library")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("Done") { showYamahaBrowser = false } }
