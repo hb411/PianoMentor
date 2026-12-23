@@ -16,6 +16,37 @@ import Foundation
         let fixture = Data(#"{"status":"ok","error_info":"","song_list":[{"song_id":1,"song_title":"Prelude"},{"song_id":"2","song_title":"Sonata"},{"song_id":1,"song_title":"Duplicate"},{"song_id":-1,"song_title":"Invalid"}]}"#.utf8) + Data([10,0])
         let songs = try ENSPIRECatalog.decodeCatalogue(fixture)
         precondition(songs == [.init(id: 1, title: "Prelude"), .init(id: 2, title: "Sonata")])
+        let unsorted: [ENSPIRECatalog.Song] = [
+            .init(id: 3, title: "Sonata 10", category: "Classical"),
+            .init(id: 2, title: "Étude", artist: "Chopin", category: "Classical"),
+            .init(id: 5, title: "Angel", category: "Pop"),
+            .init(id: 4, title: "Sonata 2", category: "Classical"),
+            .init(id: 6, title: "Angel")
+        ]
+        precondition(ENSPIRECatalog.sortedSongs(unsorted).map(\.id) == [5, 6, 2, 4, 3])
+        precondition(ENSPIRECatalog.sortedSongs(unsorted, search: "etude").map(\.id) == [2])
+        precondition(ENSPIRECatalog.sortedSongs(unsorted, search: "chopin").map(\.id) == [2])
+        precondition(ENSPIRECatalog.songSections(unsorted).map(\.title) == ["Classical", "Pop", "Uncategorized"])
+        precondition(ENSPIRECatalog.songSections(unsorted, search: "pop").first?.songs.map(\.id) == [5])
+        let anchors = [1: "Angel", 37: "Moon River", 257: "Turkish March", 297: "Clair de lune"]
+        let factory = (1...500).map { ENSPIRECatalog.Song(id: $0, title: anchors[$0] ?? "Title \($0)") }
+        let grouped = ENSPIRECatalog.standardFactoryCatalogue(factory)!
+        precondition(grouped.count == 500 && ENSPIRECatalog.songSections(grouped).count == 11)
+        precondition(grouped.first { $0.id == 257 }?.category == "50 Greats for the Piano")
+        precondition(grouped.first { $0.id == 142 }?.category == "Classical")
+        precondition(grouped.first { $0.id == 74 }?.category == "Rock")
+        precondition(ENSPIRECatalog.standardFactoryCatalogue(Array(factory.dropLast())) == nil)
+        var changed = factory
+        changed[0] = .init(id: 1, title: "Different song")
+        precondition(ENSPIRECatalog.standardFactoryCatalogue(changed) == nil)
+        let albums = try ENSPIRECatalog.decodeAlbums(Data(#"{"status":"ok","album_list":[{"album_id":2,"album_title":"Jazz"},{"album_id":"3","album_title":"Classical"},{"album_id":4,"album_title":""}]}"#.utf8))
+        precondition(albums == [.init(id: 2, title: "Jazz"), .init(id: 3, title: "Classical")])
+        let assigned = ENSPIRECatalog.assignAlbums(songs, memberships: [1: ["Jazz"], 2: ["Classical", "Pop"], 999: ["Rock"]])
+        precondition(assigned.map(\.id) == [1, 2] && assigned[0].category == "Jazz" && assigned[1].category == nil)
+        let albumURL = try piano.endpoint(.albumSongs, albumID: 2)
+        precondition(albumURL.absoluteString == "http://192.168.1.25/api/1.0/get_song_list_in_album?group=built_in_songs&album_id=2")
+        do { _ = try piano.endpoint(.albumSongs); fatalError("Missing album id accepted") }
+        catch ENSPIRECatalog.Failure.invalidResponse { }
         do { _ = try ENSPIRECatalog.decodeCatalogue(Data(#"{"status":"error","error_info":"no song","song_list":[]}"#.utf8)); fatalError("Error accepted") }
         catch ENSPIRECatalog.Failure.noSongs { }
         do { _ = try ENSPIRECatalog.decodeDevice(Data(#"{"api_version":"1.0","disklavier_id":"other"}"#.utf8)); fatalError("Unidentified device accepted") }
