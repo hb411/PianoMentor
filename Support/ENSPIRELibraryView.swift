@@ -55,9 +55,6 @@ struct ENSPIRELibraryView: View {
         var line: String { "\(seconds)s · \(routing)\n\(evidence.summary)\n\(transport)" }
     }
     private var selected: ENSPIRECatalog.Song? { songs.first { $0.id == selectedID } }
-    private var filtered: [ENSPIRECatalog.Song] {
-        search.isEmpty ? songs : songs.filter { $0.title.localizedCaseInsensitiveContains(search) }
-    }
     private var idle: Bool { !midi.isPlaying && !midi.isGuiding && !midi.isRecordingInput }
     private var hasUnambiguousSource: Bool { midi.sourceIDs.count == 1 || midi.selectedSource != nil }
     private var canTransport: Bool { client != nil && idle && !busy && sample == nil }
@@ -120,20 +117,11 @@ struct ENSPIRELibraryView: View {
                 }
             }) {
                 NavigationStack {
-                    List(filtered) { song in
-                        Button {
-                            selectedID = song.id
-                            if onSelectSong != nil { pendingNativeSong = song }
-                            browse = false
-                        } label: {
-                            HStack {
-                                Text(song.title).foregroundStyle(.primary)
-                                Spacer()
-                                if selectedID == song.id { Image(systemName: "checkmark") }
-                            }
-                        }
+                    ENSPIRESongBrowserList(songs: songs, selectedID: selectedID, search: $search) { song in
+                        selectedID = song.id
+                        if onSelectSong != nil { pendingNativeSong = song }
+                        browse = false
                     }
-                    .searchable(text: $search, prompt: "Search built-in songs")
                     .navigationTitle("Disklavier songs")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar { Button("Done") { browse = false } }
@@ -394,6 +382,95 @@ struct ENSPIRELibraryView: View {
                 status = try? await client.playback()
                 message = "Request sent. Check the piano's actual playback and MIDI reception."
             } catch { message = error.localizedDescription }
+        }
+    }
+}
+
+
+// Shared by the initial Yamaha library and the in-player song browser.
+// Keep selection callbacks separate from browse presentation and preserve IDs.
+struct ENSPIRESongBrowserList: View {
+    let songs: [ENSPIRECatalog.Song]
+    let selectedID: Int?
+    @Binding var search: String
+    var loading = false
+    var error = ""
+    var onRetry: (() -> Void)? = nil
+    var onSelect: (ENSPIRECatalog.Song) -> Void
+
+    init(songs: [ENSPIRECatalog.Song], selectedID: Int?, search: Binding<String>,
+         loading: Bool = false, error: String = "", onRetry: (() -> Void)? = nil,
+         onSelect: @escaping (ENSPIRECatalog.Song) -> Void) {
+        self.songs = songs; self.selectedID = selectedID; self._search = search
+        self.loading = loading; self.error = error; self.onRetry = onRetry; self.onSelect = onSelect
+    }
+
+    private enum Scope: Hashable {
+        case grouped, alphabetical, category(String)
+    }
+    @State private var scope: Scope = .grouped
+    private var categories: [ENSPIRECatalog.SongSection] { ENSPIRECatalog.songSections(songs) }
+    private var hasCategories: Bool { songs.contains { $0.category != nil } }
+    private var matched: [ENSPIRECatalog.Song] { ENSPIRECatalog.sortedSongs(songs, search: search) }
+    private var visible: [ENSPIRECatalog.Song] {
+        if case .category(let title) = scope, hasCategories {
+            return matched.filter { ($0.category ?? "Uncategorized") == title }
+        }
+        return matched
+    }
+
+    var body: some View {
+        List {
+            if loading { ProgressView("Reading Yamaha songs…") }
+            if !error.isEmpty {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+                if let onRetry { Button("Try again", action: onRetry) }
+            }
+            if hasCategories {
+                Picker("Collection", selection: $scope) {
+                    Text("All categories").tag(Scope.grouped)
+                    Text("All titles A–Z").tag(Scope.alphabetical)
+                    ForEach(categories) { section in
+                        Text("\(section.title) (\(section.songs.count))").tag(Scope.category(section.title))
+                    }
+                }
+            }
+            if scope == .grouped && hasCategories {
+                ForEach(ENSPIRECatalog.songSections(visible)) { section in
+                    Section("\(section.title) (\(section.songs.count))") {
+                        ForEach(section.songs) { song in songRow(song, showCategory: false) }
+                    }
+                }
+            } else {
+                ForEach(visible) { song in
+                    songRow(song, showCategory: scope == .alphabetical && hasCategories)
+                }
+            }
+            if !loading && !songs.isEmpty && visible.isEmpty {
+                Text("No matching songs").foregroundStyle(.secondary)
+            }
+        }
+        .searchable(text: $search, prompt: "Search Yamaha songs")
+        .onChange(of: songs) { _, _ in
+            if case .category(let title) = scope, !categories.contains(where: { $0.title == title }) { scope = .grouped }
+        }
+    }
+
+    private func songRow(_ song: ENSPIRECatalog.Song, showCategory: Bool) -> some View {
+        Button { onSelect(song) } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(song.title).foregroundStyle(.primary)
+                    let subtitle = [song.artist, showCategory ? song.category ?? "" : ""]
+                        .filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !subtitle.isEmpty {
+                        Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if selectedID == song.id { Image(systemName: "checkmark") }
+            }
+            .contentShape(Rectangle())
         }
     }
 }
