@@ -493,6 +493,7 @@ workflows:
                   inputChannels.removeAll()
                   receivedBySource.removeAll()
                   enspireEvidenceBySource.removeAll()
+                  enspireVisualHistory = ENSPIREVisualHistory()
                   enspireDiagnosticsGeneration += 1
                   attacksBySource.removeAll(); musicalBytesBySource.removeAll()
                   inputLastPublish = 0
@@ -507,6 +508,7 @@ workflows:
               @Published private(set) var sourceActivity = ""
               private var receivedBySource: [UInt32: Int] = [:]
               private var enspireEvidenceBySource: [UInt32: ENSPIREInputEvidence] = [:]
+              @Published private(set) var enspireVisualHistory = ENSPIREVisualHistory()
               private(set) var enspireDiagnosticsGeneration = 0
               func enspireInputEvidence() -> ENSPIREInputEvidence {
                   if let selectedSource { return enspireEvidenceBySource[selectedSource, default: .init()] }
@@ -638,6 +640,7 @@ workflows:
                       if self.sourceIDs != updatedSourceIDs { self.enspireDiagnosticsGeneration += 1 }
                       self.sourceIDs = updatedSourceIDs
                       self.enspireEvidenceBySource = self.enspireEvidenceBySource.filter { currentSources.contains($0.key) }
+                      self.enspireVisualHistory.retainSources(currentSources)
                       if let selectedSource = self.selectedSource, !currentSources.contains(selectedSource) {
                           if self.isRecordingInput { self.recordingStatus = "Recording source disconnected; save the captured performance." }
                           else { self.selectedSource = nil }
@@ -776,6 +779,14 @@ workflows:
                           releases: receivedEvents.filter { $0.1 >= 0 && !$0.3 }.count,
                           sustain: receivedEvents.filter { $0.1 == -2 }.count)
                       self.enspireEvidenceBySource[source, default: .init()] = self.enspireEvidenceBySource[source, default: .init()] + snapshot
+                      // Record decoded attacks even if a note-off follows before
+                      // SwiftUI can render a held-note snapshot.
+                      let visualAttacks = capturedEvents.compactMap { event -> ENSPIREVisualAttack? in
+                          guard event.status & 0xF0 == 0x90, event.data2 > 0, (21...108).contains(Int(event.data1)) else { return nil }
+                          return ENSPIREVisualAttack(source: source, channel: Int(event.status & 0x0F) + 1,
+                              pitch: Int(event.data1), onset: event.seconds, receivedAt: receivedAt)
+                      }
+                      if !visualAttacks.isEmpty { self.enspireVisualHistory.record(visualAttacks) }
                       let selected = self.selectedSource == nil || self.selectedSource == source
                       if selected && self.isRecordingInput && !capturedEvents.isEmpty {
                           if self.recordingOrigin == nil { self.recordingOrigin = capturedEvents[0].seconds }
@@ -806,7 +817,8 @@ workflows:
                               if self.held.removeValue(forKey: key) == nil { self.inputUnmatchedReleases += 1 }
                           }
                       }
-                      self.activeNotes = Set(self.held.values)
+                      let heldNotes = Set(self.held.values)
+                      if self.activeNotes != heldNotes { self.activeNotes = heldNotes }
                       if let last = self.lastNote, !self.activeNotes.contains(last) {
                           self.lastNote = self.activeNotes.max()
                       }
@@ -4291,10 +4303,8 @@ workflows:
                   case .scales: scalePreview
                   case .midi, .practice:
                       if let nativeSelection {
-                          ENSPIREPlayerView(selection: nativeSelection, onClose: closeNativeSong, onBrowse: {
-                              closeNativeSong()
-                              browseNativeSongs()
-                          }).environmentObject(midi).id(nativeSelection.id)
+                          ENSPIREPlayerView(selection: nativeSelection, onClose: closeNativeSong, onSelectSong: openNativeSong)
+                              .environmentObject(midi).id(nativeSelection.id)
                       } else { songPreview }
                   }
               }
@@ -4851,6 +4861,9 @@ workflows:
               let notes: Set<Int>
               var timingScale: Double = 1.0
               var liveMode = false
+              // Optional decoded event stream for native Yamaha playback.
+              // Other views keep their existing held-note/rhythm behavior.
+              var recordedAttacks: [ENSPIREVisualAttack]? = nil
               private struct Attack: Identifiable {
                   let id = UUID()
                   let note: Int
@@ -4882,7 +4895,8 @@ workflows:
               }
               var body: some View {
                   Canvas { context, size in
-                      let recent = attacks.filter { (21...108).contains($0.note) }.sorted { $0.onset == $1.onset ? $0.note < $1.note : $0.onset < $1.onset }
+                      let history = recordedAttacks.map { $0.map { Attack(note: $0.pitch, onset: $0.onset) } } ?? attacks
+                      let recent = history.filter { (21...108).contains($0.note) }.sorted { $0.onset == $1.onset ? $0.note < $1.note : $0.onset < $1.onset }
                       var groups: [[Attack]] = []
                       for attack in recent {
                           if let first = groups.last?.first, attack.onset - first.onset <= 0.045, !groups[groups.count - 1].contains(where: { $0.note == attack.note }) {
@@ -4968,16 +4982,17 @@ workflows:
                       }
                       }
                   }
-                  .onAppear { if !liveMode { capture([], notes) } }
-                  .onChange(of: notes) { previous, current in if !liveMode { capture(previous, current) } }
+                  .onAppear { if !liveMode && recordedAttacks == nil { capture([], notes) } }
+                  .onChange(of: notes) { previous, current in if !liveMode && recordedAttacks == nil { capture(previous, current) } }
                   .task(id: notes) {
-                      // Clear idle notation in both live and playback views.
-                      guard !liveMode, notes.isEmpty else { return }
+                      // Native note history is kept during rests; other views
+                      // retain their existing idle clearing behavior.
+                      guard recordedAttacks == nil, !liveMode, notes.isEmpty else { return }
                       do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
                       guard !Task.isCancelled else { return }
                       attacks.removeAll()
                   }
-                  .accessibilityLabel(liveMode ? "Currently held pitches, simultaneous notes stacked" : "Inferred rhythmic staff at reference 120 BPM, simultaneous notes stacked")
+                  .accessibilityLabel(recordedAttacks != nil ? "Recent received MIDI pitches, not an engraved score" : (liveMode ? "Currently held pitches, simultaneous notes stacked" : "Inferred rhythmic staff at reference 120 BPM, simultaneous notes stacked"))
               }
           }
 
