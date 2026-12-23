@@ -4,8 +4,10 @@ import Foundation
     static func main() throws {
         let piano = try ENSPIRECatalog(address: " 192.168.1.25 ")
         precondition(piano.address == "192.168.1.25")
+        let localized = try ENSPIRECatalog(address: " 10,0,0,60 ")
+        precondition(localized.address == "10.0.0.60")
         for value in ["8.8.8.8", "192.168.1.256", "http://192.168.1.25", "192.168.1.25:80",
-                      "192.168.001.25", "172.32.0.1", "127.0.0.1", "192.168.1.25/a", "10.0.0.1@8.8.8.8"] {
+                      "192.168.001.25", "172.32.0.1", "127.0.0.1", "192.168.1.25/a", "10.0.0.1@8.8.8.8", "8,8,8,8", "10,,0,60", "10,0,0,999"] {
             do { _ = try ENSPIRECatalog(address: value); fatalError("Address accepted: " + value) }
             catch ENSPIRECatalog.Failure.invalidAddress { }
         }
