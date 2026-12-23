@@ -25,6 +25,15 @@ workflows:
           set -e
           mkdir -p PianoMentor
           cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift PianoMentor/
+          cp Support/ENSPIRECatalog.swift Support/ENSPIRELibraryView.swift PianoMentor/
+          python3 - <<'PY'
+          import plistlib
+          with open('PianoMentorLocalNetwork.plist', 'wb') as f:
+              plistlib.dump({
+                  'NSLocalNetworkUsageDescription': 'Connect to your ENSPIRE piano on the same local network to browse titles and monitor playback.',
+                  'NSAppTransportSecurity': {'NSAllowsLocalNetworking': True}
+              }, f)
+          PY
           cat > project.yml <<'YAML'
           name: PianoMentor
           options:
@@ -46,6 +55,7 @@ workflows:
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
                 
                   GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_FILE: PianoMentorLocalNetwork.plist
                   INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
                   INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Connect your Bluetooth MIDI keyboard or piano."
                   INFOPLIST_KEY_UILaunchScreen_Generation: YES
@@ -404,6 +414,8 @@ workflows:
                   inputRepeatedAttacks = 0; inputUnmatchedReleases = 0
                   inputChannels.removeAll()
                   receivedBySource.removeAll()
+                  enspireEvidenceBySource.removeAll()
+                  enspireDiagnosticsGeneration += 1
                   attacksBySource.removeAll(); musicalBytesBySource.removeAll()
                   inputLastPublish = 0
                   sourceActivity = ""
@@ -416,6 +428,14 @@ workflows:
               @Published private(set) var selectedSource: MIDIEndpointRef?
               @Published private(set) var sourceActivity = ""
               private var receivedBySource: [UInt32: Int] = [:]
+              private var enspireEvidenceBySource: [UInt32: ENSPIREInputEvidence] = [:]
+              private(set) var enspireDiagnosticsGeneration = 0
+              func enspireInputEvidence() -> ENSPIREInputEvidence {
+                  if let selectedSource { return enspireEvidenceBySource[selectedSource, default: .init()] }
+                  return sourceIDs.reduce(ENSPIREInputEvidence()) { total, endpoint in
+                      total + enspireEvidenceBySource[endpoint, default: .init()]
+                  }
+              }
               private var attacksBySource: [UInt32: Int] = [:]
               private var musicalBytesBySource: [UInt32: Int] = [:]
               private var inputLastPublish = 0.0
@@ -536,7 +556,10 @@ workflows:
                   DispatchQueue.main.async {
                       self.sources = s; self.destinations = d
                       self.instrumentNames = uniqueNames
-                      self.sourceIDs = (0..<MIDIGetNumberOfSources()).map { MIDIGetSource($0) }
+                      let updatedSourceIDs = (0..<MIDIGetNumberOfSources()).map { MIDIGetSource($0) }
+                      if self.sourceIDs != updatedSourceIDs { self.enspireDiagnosticsGeneration += 1 }
+                      self.sourceIDs = updatedSourceIDs
+                      self.enspireEvidenceBySource = self.enspireEvidenceBySource.filter { currentSources.contains($0.key) }
                       if let selectedSource = self.selectedSource, !currentSources.contains(selectedSource) {
                           if self.isRecordingInput { self.recordingStatus = "Recording source disconnected; save the captured performance." }
                           else { self.selectedSource = nil }
@@ -669,7 +692,12 @@ workflows:
                       if !musicalPreview.isEmpty { self.inputLastMusicalRaw = musicalPreview }
                       self.receivedBySource[source, default: 0] += packetCount
                       self.musicalBytesBySource[source, default: 0] += receivedMusicalByteCount
-                      self.attacksBySource[source, default: 0] += receivedEvents.filter { $0.1 >= 0 && $0.3 }.count
+                      let attacks = receivedEvents.filter { $0.1 >= 0 && $0.3 }.count
+                      self.attacksBySource[source, default: 0] += attacks
+                      let snapshot = ENSPIREInputEvidence(packets: packetCount, sensing: receivedSensing, attacks: attacks,
+                          releases: receivedEvents.filter { $0.1 >= 0 && !$0.3 }.count,
+                          sustain: receivedEvents.filter { $0.1 == -2 }.count)
+                      self.enspireEvidenceBySource[source, default: .init()] = self.enspireEvidenceBySource[source, default: .init()] + snapshot
                       let selected = self.selectedSource == nil || self.selectedSource == source
                       if selected && self.isRecordingInput && !capturedEvents.isEmpty {
                           if self.recordingOrigin == nil { self.recordingOrigin = capturedEvents[0].seconds }
@@ -2744,6 +2772,7 @@ workflows:
               @State private var musicCredits: ClassicalTrack?
               @State private var songSearch = ""
               @State private var showLibraryBrowser = false
+              @State private var showENSPIREMonitor = false
               @AppStorage("midiCurrentRepertoire") private var repertoireJSON = "[]"
               @AppStorage("midiCurrentRepertoireInitialized") private var repertoireInitialized = false
               private var repertoireNames: [String] {
@@ -2865,6 +2894,9 @@ workflows:
                           Button { openLibraryBrowser() } label: {
                               Label("Browse music library (\(importedSongs.count))", systemImage: "music.note.list")
                           }
+                          Button { showENSPIREMonitor = true } label: {
+                              Label("Disklavier live monitor", systemImage: "pianokeys")
+                          }.disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
                       }
                       Section("Playback settings") {
                           HStack {
@@ -2931,6 +2963,8 @@ workflows:
                           Toggle("Legacy MIDI packet transport", isOn: $midi.mechanicalLegacyPackets)
                               .disabled(midi.isPlaying || midi.localAudio)
                           Section("Disklavier input") {
+                              Button("Open Disklavier live monitor") { showENSPIREMonitor = true }
+                                  .disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
                               Picker("Input source", selection: Binding(get: { midi.selectedSource }, set: { midi.selectSource($0) })) {
                                   Text("All connected sources").tag(Optional<MIDIEndpointRef>.none)
                                   ForEach(Array(midi.sourceIDs.enumerated()), id: \.element) { index, endpoint in
@@ -4022,6 +4056,9 @@ workflows:
                   .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                       if page == .midi && !importingMIDI { refreshSongs(); synchronizeFolder() }
                   }
+                  .sheet(isPresented: $showENSPIREMonitor) {
+                      ENSPIRELibraryView().environmentObject(midi)
+                  }
                   .sheet(isPresented: $showingBluetoothMIDI, onDismiss: { midi.refresh() }) {
                       VStack(spacing: 0) {
                           HStack {
@@ -5082,6 +5119,8 @@ workflows:
           SWIFT
           swiftc PianoMentor/ScalePractice.swift PianoMentor/ScorePractice.swift PianoMentor/HarmonyPractice.swift PianoMentor/KeyboardProjection.swift PianoMentor/KeyboardRange.swift /tmp/ScalePracticeTests.swift -o /tmp/pianomentor-scale-tests
           /tmp/pianomentor-scale-tests
+          swiftc Support/ENSPIRECatalog.swift Support/ENSPIRECatalogTests.swift -o /tmp/pianomentor-enspire-tests
+          /tmp/pianomentor-enspire-tests
           swiftc Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/PlannerTests.swift -o /tmp/pianomentor-regression
           /tmp/pianomentor-regression "PianoMentor/Bach - Prelude in C BWV 846.mid"
           # Original synthetic files: exercise the exact production reader, not a parallel parser.
@@ -5319,6 +5358,10 @@ workflows:
           with zipfile.ZipFile(ipa) as z:
               p = next(n for n in z.namelist() if n.startswith('Payload/') and n.endswith('.app/Info.plist') and n.count('/') == 2)
               info = plistlib.loads(z.read(p))
+              assert info.get('NSLocalNetworkUsageDescription'), 'Missing ENSPIRE local network permission reason'
+              ats = info.get('NSAppTransportSecurity', {})
+              assert ats.get('NSAllowsLocalNetworking') is True, 'Missing scoped local network ATS permission'
+              assert not ats.get('NSAllowsArbitraryLoads', False), 'Unnecessary global ATS exception'
               bach_path = p.rsplit('/', 1)[0] + '/Bach - Prelude in C BWV 846.mid'
               assert bach_path in z.namelist(), 'Missing bundled Bach MIDI'
               assert z.read(bach_path) == open('PianoMentor/Bach - Prelude in C BWV 846.mid', 'rb').read(), 'Bundled Bach MIDI differs from source'
