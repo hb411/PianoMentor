@@ -67,6 +67,12 @@ import Foundation
         // pitches the display must flash its actual attack.
         precondition(ENSPIREVisualHistory.visiblePitches(held: [], attacks: selected, now: 10.1) == [60])
         precondition(ENSPIREVisualHistory.visiblePitches(held: [64], attacks: selected, now: 11) == [64])
+        // Recently released notes clear after a short phrase; long-held notes
+        // remain, without duplicated old strikes of the same key.
+        precondition(ENSPIREVisualHistory.staffAttacks(held: [], attacks: selected, now: 11) == selected)
+        precondition(ENSPIREVisualHistory.staffAttacks(held: [], attacks: selected, now: 12).isEmpty)
+        precondition(ENSPIREVisualHistory.staffAttacks(held: [60], attacks: selected, now: 12) == [repeatAttack])
+        precondition(ENSPIREVisualHistory.staffAttacks(held: [], attacks: selected, now: 9).isEmpty)
         precondition(visuals.attacks(sources: [2], since: 9) == [other])
         precondition(visuals.attacks(sources: [1], since: 10.01) == [repeatAttack])
         visuals.record(Array(repeating: first, count: 200))
