@@ -55,6 +55,24 @@ import Foundation
         precondition(routing == "Port: usb · Mode: keyboard · Channel: 1")
         let settingsURL = try piano.endpoint(.midiSettings)
         precondition(settingsURL.absoluteString == "http://192.168.1.25/ctrl/settings.json")
-        print("ENSPIRE catalogue, discovery, routing and input evidence fixtures passed")
+        var visuals = ENSPIREVisualHistory()
+        let first = ENSPIREVisualAttack(source: 1, channel: 1, pitch: 60, onset: 9.99, receivedAt: 10)
+        let repeatAttack = ENSPIREVisualAttack(source: 1, channel: 1, pitch: 60, onset: 10.02, receivedAt: 10.02)
+        let other = ENSPIREVisualAttack(source: 2, channel: 2, pitch: 72, onset: 10.02, receivedAt: 10.02)
+        let outside = ENSPIREVisualAttack(source: 1, channel: 1, pitch: 12, onset: 10, receivedAt: 10)
+        visuals.record([first, repeatAttack, other, outside])
+        let selected = visuals.attacks(sources: [1], since: 9)
+        precondition(selected == [first, repeatAttack])
+        // A short note may be released in the same packet: even with no held
+        // pitches the display must flash its actual attack.
+        precondition(ENSPIREVisualHistory.visiblePitches(held: [], attacks: selected, now: 10.1) == [60])
+        precondition(ENSPIREVisualHistory.visiblePitches(held: [64], attacks: selected, now: 11) == [64])
+        precondition(visuals.attacks(sources: [2], since: 9) == [other])
+        precondition(visuals.attacks(sources: [1], since: 10.01) == [repeatAttack])
+        visuals.record(Array(repeating: first, count: 200))
+        precondition(visuals.attacks(sources: [1], since: 9).count == 128)
+        visuals.retainSources([2])
+        precondition(visuals.attacks(sources: [1], since: 9).isEmpty)
+        print("ENSPIRE catalogue, discovery, routing, input evidence and visual event fixtures passed")
     }
 }
