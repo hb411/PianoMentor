@@ -24,7 +24,7 @@ workflows:
         script: |
           set -e
           mkdir -p PianoMentor
-          cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift PianoMentor/
+          cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/RecordingEditorView.swift PianoMentor/
           cp Support/ENSPIRECatalog.swift Support/ENSPIRELibraryView.swift Support/ENSPIREPlayerView.swift Support/QuickTourView.swift PianoMentor/
           python3 - <<'PY'
           import plistlib
@@ -521,6 +521,7 @@ workflows:
               private var inputLastPublish = 0.0
               @Published private(set) var isRecordingInput = false
               @Published private(set) var recordingStatus = ""
+              @Published private(set) var lastRecordingURL: URL?
               private var recordingOrigin: Double?
               private var recordingEvents: [MIDIRecording.Event] = []
               func selectSource(_ endpoint: MIDIEndpointRef?) {
@@ -556,6 +557,7 @@ workflows:
                       let stopTime = AVAudioTime.seconds(forHostTime: mach_absolute_time())
                       let capturedLength = max(0, stopTime - (recordingOrigin ?? stopTime))
                       try MIDIRecording.encode(recordingEvents, endTime: capturedLength).write(to: url, options: .atomic)
+                      lastRecordingURL = url
                       recordingStatus = "Saved: " + url.lastPathComponent
                       recordingEvents.removeAll()
                       if let selectedSource, !sourceIDs.contains(selectedSource) { self.selectedSource = nil }
@@ -2942,6 +2944,22 @@ workflows:
               @State private var musicCredits: ClassicalTrack?
               @State private var songSearch = ""
               @State private var showLibraryBrowser = false
+              @State private var recordingToEdit: RecordingEditSelection?
+              @State private var pendingRecordingEdit: URL?
+              private func editableRecording(_ url: URL) -> Bool {
+                  url.lastPathComponent.hasPrefix("MIDI recording ") &&
+                  url.deletingLastPathComponent().standardizedFileURL.path == musicFolder.standardizedFileURL.path
+              }
+              private func beginRecordingEdit(_ url: URL) {
+                  guard editableRecording(url), !midi.isRecordingInput, nativeSelection == nil else { return }
+                  midi.stopPlayback()
+                  if showLibraryBrowser {
+                      pendingRecordingEdit = url
+                      showLibraryBrowser = false
+                  } else {
+                      recordingToEdit = RecordingEditSelection(url: url)
+                  }
+              }
               @State private var showENSPIREMonitor = false
               @State private var browseNativeForPlayer = false
               @State private var nativeSelection: ENSPIRENativeSelection?
@@ -3186,6 +3204,9 @@ workflows:
                               else { midi.startInputRecording() }
                           }
                           if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
+                              if let url = midi.lastRecordingURL, !midi.isRecordingInput {
+                                  Button { beginRecordingEdit(url) } label: { Label("Edit last recording", systemImage: "slider.horizontal.3") }
+                              }
                           Text("Play a song on your connected piano while recording. Only transmitted MIDI events can be captured.")
                               .font(.caption).foregroundStyle(.secondary)
                           Toggle("Mechanical diagnostic: serialized song attacks", isOn: $midi.mechanicalDurationTest)
@@ -3314,6 +3335,10 @@ workflows:
                                   Menu {
                                       if let track = classicalTrack(song) {
                                           Button { musicCredits = track } label: { Label("Music source and license", systemImage: "info.circle") }
+                                      }
+                                      if editableRecording(song) {
+                                          Button { beginRecordingEdit(song) } label: { Label("Edit recording", systemImage: "slider.horizontal.3") }
+                                              .disabled(midi.isRecordingInput)
                                       }
                                       ShareLink(item: song) { Label("Share original MIDI", systemImage: "square.and.arrow.up") }
                                       Button { beginPlaylist(for: song) } label: { Label("New playlist", systemImage: "plus") }
@@ -4131,6 +4156,9 @@ workflows:
                               }
                               .disabled(midi.isPlaying && !midi.isRecordingInput)
                               if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
+                              if let url = midi.lastRecordingURL, !midi.isRecordingInput {
+                                  Button { beginRecordingEdit(url) } label: { Label("Edit last recording", systemImage: "slider.horizontal.3") }
+                              }
                           }
                           Section {
                               DisclosureGroup(isExpanded: $advancedMIDISettings) {
@@ -4457,8 +4485,20 @@ workflows:
                           importError = error.localizedDescription
                       }
                   }
-                  .sheet(isPresented: $showLibraryBrowser) {
+                  .sheet(isPresented: $showLibraryBrowser, onDismiss: {
+                      if let url = pendingRecordingEdit {
+                          pendingRecordingEdit = nil
+                          recordingToEdit = RecordingEditSelection(url: url)
+                      }
+                  }) {
                       musicLibraryBrowser.presentationDetents([.large])
+                  }
+                  .sheet(item: $recordingToEdit) { item in
+                      RecordingEditorView(url: item.url) { editedURL in
+                          refreshSongs()
+                          page = .midi
+                          openSong(editedURL)
+                      }.presentationDetents([.large])
                   }
                   .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
                   .tint([Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))])
