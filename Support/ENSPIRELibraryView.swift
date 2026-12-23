@@ -21,6 +21,8 @@ struct ENSPIRELibraryView: View {
     @State private var search = ""
     @State private var status: ENSPIRECatalog.Playback?
     @State private var busy = false
+    @State private var connectionAlert = false
+    @State private var connectionStage = ""
     @State private var message = ""
     @State private var statusError = ""
     @State private var route = "USB"
@@ -137,6 +139,9 @@ struct ENSPIRELibraryView: View {
             .task(id: client?.address) { await pollStatus() }
         }
         .interactiveDismissDisabled(busy || sample != nil)
+        .alert("Disklavier connection", isPresented: $connectionAlert) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(message) }
     }
 
     private var connectionSection: some View {
@@ -149,7 +154,7 @@ struct ENSPIRELibraryView: View {
                     message = ""; statusError = ""
                 }
             Button { connect() } label: {
-                Label(busy ? "Working…" : "Connect to piano", systemImage: "wifi")
+                Label(busy ? (connectionStage.isEmpty ? "Working…" : connectionStage) : "Connect to piano", systemImage: "wifi")
             }.disabled(busy || sample != nil || !idle)
             if let device {
                 LabeledContent("Model / firmware", value: "\(device.model) / \(device.firmware)")
@@ -307,21 +312,26 @@ struct ENSPIRELibraryView: View {
 
     private func connect() {
         guard !busy, idle, sample == nil else { return }
-        busy = true; message = ""; statusError = ""
+        busy = true; message = ""; statusError = ""; connectionStage = "Identifying piano…"
         client = nil; device = nil; songs = []; selectedID = nil; status = nil
         let input = address
         Task { @MainActor in
-            defer { busy = false }
+            defer { busy = false; connectionStage = "" }
+            var stage = "Identify piano"
             do {
                 let candidate = try ENSPIRECatalog(address: input)
                 device = try await candidate.identify()
                 client = candidate
-                do { songs = try await candidate.songs() }
-                catch { message = "Piano identified; catalogue unavailable: " + error.localizedDescription }
+                stage = "Read built-in songs"; connectionStage = "Reading Yamaha library…"
+                songs = try await candidate.songs()
+                message = "Connected · \(songs.count) built-in songs."
+                connectionStage = "Checking playback…"
                 status = try? await candidate.playback()
                 if onSelectSong != nil && !songs.isEmpty { search = ""; browse = true }
             } catch {
-                message = error.localizedDescription + " Check the IP and iPad Settings → Privacy & Security → Local Network."
+                let detail = error as NSError
+                message = stage + " failed: " + error.localizedDescription + " (\(detail.domain) \(detail.code)). Check iPad Settings → Privacy & Security → Local Network and verify the address in Safari."
+                connectionAlert = true
             }
         }
     }
