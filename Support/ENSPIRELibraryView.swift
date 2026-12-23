@@ -13,6 +13,7 @@ struct ENSPIRELibraryView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("enspireLocalAddress") private var address = ""
     @State private var client: ENSPIRECatalog?
+    @State private var attemptedSavedConnection = false
     @State private var device: ENSPIRECatalog.Device?
     @State private var songs: [ENSPIRECatalog.Song] = []
     @State private var selectedID: Int?
@@ -137,6 +138,12 @@ struct ENSPIRELibraryView: View {
                 }
             }
             .task(id: client?.address) { await pollStatus() }
+            .task {
+                if onSelectSong != nil && !attemptedSavedConnection {
+                    attemptedSavedConnection = true
+                    if !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { connect() }
+                }
+            }
         }
         .interactiveDismissDisabled(busy || sample != nil)
         .alert("Disklavier connection", isPresented: $connectionAlert) {

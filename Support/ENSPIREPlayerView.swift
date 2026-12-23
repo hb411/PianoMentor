@@ -17,7 +17,10 @@ struct ENSPIREPlayerView: View {
 
     @State private var status: ENSPIRECatalog.Playback?
     @State private var error = ""
+    @State private var statusError = ""
     @State private var busy = false
+    @State private var volumeDraft = 0.0
+    @State private var draggingVolume = false
     @State private var baseline = ENSPIREInputEvidence()
     @State private var playbackObservedAt: Date?
     @State private var confirmLeave = false
@@ -26,6 +29,24 @@ struct ENSPIREPlayerView: View {
         !busy && !midi.isPlaying && !midi.isGuiding && !midi.isRecordingInput
     }
     private var inactive: Bool { ["pause", "stop", "nosong"].contains(state) }
+    private var fresh: Bool { status != nil && statusError.isEmpty }
+    private var selectedIsLoaded: Bool {
+        guard let status else { return false }
+        return matchesSelection(status)
+    }
+    private func matchesSelection(_ playback: ENSPIRECatalog.Playback) -> Bool {
+        playback.title.compare(selection.song.title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+    }
+    private var canResume: Bool {
+        fresh && state == "pause" && selectedIsLoaded && (status?.positionSeconds ?? 0) > 0
+    }
+    private var canVolume: Bool {
+        canTransport && fresh && state != "load" && state != "radio" && status?.mainVolume != nil
+    }
+    private var displayedTitle: String {
+        if state == "play", let title = status?.title, !title.isEmpty { return title }
+        return selection.song.title
+    }
     private var unambiguous: Bool {
         midi.sourceIDs.count == 1 || (midi.selectedSource.map { midi.sourceIDs.contains($0) } ?? false)
     }
@@ -45,10 +66,13 @@ struct ENSPIREPlayerView: View {
     var body: some View {
         GeometryReader { geo in
             VStack(spacing: 8) {
-                Text(selection.song.title).font(.title2.weight(.semibold))
+                Text(displayedTitle).font(.title2.weight(.semibold))
                     .lineLimit(2).minimumScaleFactor(0.65)
                     .accessibilityAddTraits(.isHeader)
-                Text("Yamaha Disklavier • Live MIDI").font(.caption).foregroundStyle(.secondary)
+                Text(selectedIsLoaded && !(status?.artist.isEmpty ?? true)
+                     ? "Yamaha Disklavier · " + (status?.artist ?? "")
+                     : "Yamaha Disklavier · Live MIDI")
+                    .font(.caption).foregroundStyle(.secondary)
                 ViewThatFits(in: .horizontal) {
                     HStack { transport; Spacer(minLength: 4); navigation }
                     VStack(spacing: 6) { transport; navigation }
@@ -57,16 +81,19 @@ struct ENSPIREPlayerView: View {
                     HStack {
                         Text(clock).monospacedDigit()
                         Spacer(minLength: 4)
-                        Text(state.isEmpty ? "Status unavailable" : "Piano: " + state)
+                        Text(busy ? "Waiting for piano…" : (!fresh ? "Status unavailable" : "Piano: " + state))
                     }.font(.caption)
                     if let status, let pos = status.positionSeconds, let duration = status.lengthSeconds, duration > 0 {
                         ProgressView(value: min(1, max(0, pos / duration)))
                     }
-                    if let status, !status.title.isEmpty, status.title != selection.song.title {
-                        Text("Piano reports: " + status.title).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    if let status, !status.title.isEmpty, !selectedIsLoaded {
+                        Text(state == "play" ? "Selected: " + selection.song.title : "Piano has loaded: " + status.title)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
+                    if !statusError.isEmpty { Text(statusError).font(.caption).foregroundStyle(.secondary) }
                     if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.secondary) }
                 }
+                volumeControls
                 inputControls
                 LivePitchStaff(notes: pitches, liveMode: true)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -92,21 +119,65 @@ struct ENSPIREPlayerView: View {
         HStack(spacing: 6) {
             Button {
                 resetEvidence()
-                command { try await selection.client.play(selection.song) }
-            } label: { Label("Play from start", systemImage: "play.fill") }
-                .accessibilityHint("Start the selected Yamaha song from the beginning.")
-                .disabled(!canTransport || !inactive)
-            Button { command { try await selection.client.pause() } } label: { Label("Pause", systemImage: "pause.fill") }
-                .disabled(!canTransport || state != "play")
-            Button { command { try await selection.client.stop() } } label: { Label("Stop", systemImage: "stop.fill") }
+                if canResume {
+                    command(expect: { $0.state == "play" && self.matchesSelection($0) }) { try await selection.client.resume() }
+                } else {
+                    command(expect: { $0.state == "play" && self.matchesSelection($0) }) { try await selection.client.play(selection.song) }
+                }
+            } label: { Label(canResume ? "Resume" : "Play", systemImage: "play.fill") }
+                .accessibilityHint("Resume the paused song or start the selected Yamaha song.")
+                .disabled(!canTransport || !fresh || !inactive)
+            Button { command(expect: { $0.state == "pause" }) { try await selection.client.pause() } } label: { Label("Pause", systemImage: "pause.fill") }
+                .disabled(!canTransport || !fresh || state != "play")
+            Button { command(expect: Self.stopped) { try await selection.client.stop() } } label: { Label("Stop", systemImage: "stop.fill") }
                 .disabled(!canTransport || state == "load" || state == "radio")
+            Button {
+                resetEvidence()
+                command(expect: { $0.state == "play" && self.matchesSelection($0) }) { try await selection.client.play(selection.song) }
+            } label: { Image(systemName: "backward.end.fill") }
+                .accessibilityLabel("Restart selected song from beginning")
+                .disabled(!canTransport || !fresh || !inactive)
         }.buttonStyle(.bordered).font(.caption).fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var volumeControls: some View {
+        HStack(spacing: 6) {
+            Label("Piano volume", systemImage: "speaker.wave.2")
+            Slider(value: $volumeDraft, in: 0...100, step: 1, onEditingChanged: { editing in
+                draggingVolume = editing
+                if !editing { setVolume(Int(volumeDraft.rounded())) }
+            })
+                .accessibilityLabel("Yamaha piano volume")
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: setVolume(min(100, Int(volumeDraft) + 5))
+                    case .decrement: setVolume(max(0, Int(volumeDraft) - 5))
+                    @unknown default: break
+                    }
+                }
+                .disabled(!canVolume)
+            Text(status?.mainVolume == nil ? "—" : "\(Int(volumeDraft))%").monospacedDigit()
+                .frame(minWidth: 40, alignment: .trailing)
+        }.font(.caption)
+    }
+
+    private func setVolume(_ value: Int) {
+        guard canVolume, status?.mainVolume != value else { return }
+        volumeDraft = Double(value)
+        command(expect: { $0.mainVolume == value }, settle: 800_000_000) {
+            try await selection.client.setMainVolume(value)
+        }
+    }
+
+    private static func stopped(_ playback: ENSPIRECatalog.Playback) -> Bool {
+        ["stop", "nosong"].contains(playback.state) ||
+        (playback.state == "pause" && (playback.positionSeconds ?? .infinity) <= 1)
     }
 
     private var navigation: some View {
         HStack(spacing: 6) {
             Button("Browse Yamaha") { leave(browse: true) }
-                .disabled(!canTransport || !inactive)
+                .disabled(!canTransport || !fresh || !inactive)
             Button("My MIDI library") { leave(browse: false) }
                 .disabled(!canTransport || state == "load")
         }.buttonStyle(.bordered).font(.caption).fixedSize(horizontal: true, vertical: false)
@@ -152,6 +223,7 @@ struct ENSPIREPlayerView: View {
             playbackObservedAt = nil
         }
         status = value
+        if let volume = value.mainVolume, !draggingVolume { volumeDraft = Double(volume) }
     }
     @MainActor private func poll() async {
         while !Task.isCancelled {
@@ -159,29 +231,43 @@ struct ENSPIREPlayerView: View {
                 do {
                     let update = try await selection.client.playback()
                     guard !Task.isCancelled else { return }
-                    if !busy { apply(update); error = "" }
+                    if !busy { apply(update); statusError = "" }
                 } catch {
-                    if !Task.isCancelled && !busy { status = nil; self.error = "Piano status unavailable. Check your local network." }
+                    if !Task.isCancelled && !busy { statusError = "Piano status unavailable. Check your local network." }
                 }
             }
             do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
         }
     }
-    private func command(_ action: @escaping () async throws -> Void) {
+    private func command(expect: @escaping (ENSPIRECatalog.Playback) -> Bool,
+                         settle: UInt64 = 2_500_000_000,
+                         _ action: @escaping () async throws -> Void) {
         guard canTransport else { return }
         busy = true; error = ""
         Task { @MainActor in
             defer { busy = false }
             do {
                 try await action()
-                try await Task.sleep(nanoseconds: 2_500_000_000)
-                apply(try await selection.client.playback())
-            } catch { status = nil; self.error = error.localizedDescription }
+                try await Task.sleep(nanoseconds: settle)
+                for attempt in 0..<3 {
+                    do {
+                        let update = try await selection.client.playback()
+                        apply(update)
+                        statusError = ""
+                        if expect(update) { return }
+                    } catch { statusError = "Could not read the piano's response." }
+                    if attempt < 2 { try await Task.sleep(nanoseconds: 750_000_000) }
+                }
+                error = "The piano did not confirm the requested change."
+            } catch {
+                self.error = error.localizedDescription
+                if let volume = status?.mainVolume { volumeDraft = Double(volume) }
+            }
         }
     }
     private func leave(browse: Bool) {
         guard canTransport else { return }
-        if inactive {
+        if fresh && inactive {
             if browse { onBrowse() } else { onClose() }
             return
         }
@@ -193,9 +279,15 @@ struct ENSPIREPlayerView: View {
             do {
                 try await selection.client.stop()
                 try await Task.sleep(nanoseconds: 2_500_000_000)
-                apply(try await selection.client.playback())
-            } catch { status = nil; self.error = error.localizedDescription }
-            if inactive { onClose() } else { confirmLeave = true }
+                let update = try await selection.client.playback()
+                apply(update)
+                statusError = ""
+                if Self.stopped(update) { onClose() } else { confirmLeave = true }
+            } catch {
+                self.error = error.localizedDescription
+                statusError = "Could not confirm playback stopped."
+                confirmLeave = true
+            }
         }
     }
 }

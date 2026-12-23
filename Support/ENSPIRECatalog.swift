@@ -7,7 +7,7 @@ import FoundationNetworking
 // not the music file or note stream. Never infer notes from a song title.
 struct ENSPIRECatalog {
     enum Failure: LocalizedError {
-        case invalidAddress, invalidResponse, unidentifiedDevice, refused, noSongs
+        case invalidAddress, invalidResponse, unidentifiedDevice, refused, noSongs, invalidVolume
         case unexpectedHTTPStatus(Int)
         var errorDescription: String? {
             switch self {
@@ -17,6 +17,7 @@ struct ENSPIRECatalog {
             case .unidentifiedDevice: return "The address did not identify itself as an ENSPIRE."
             case .refused: return "The piano declined the request. Check the controller and connection."
             case .noSongs: return "The piano reported no built-in songs."
+            case .invalidVolume: return "Piano volume must be between 0 and 100."
             }
         }
     }
@@ -38,6 +39,7 @@ struct ENSPIRECatalog {
         let state: String
         let positionSeconds: Double?
         let lengthSeconds: Double?
+        let mainVolume: Int?
     }
 
     let address: String
@@ -58,16 +60,19 @@ struct ENSPIRECatalog {
     }
 
     // Only the explicit, known operations below may reach the local device.
-    private enum Command: String {
+    enum Command: String {
         case identity = "static_info"
         case catalogue = "get_song_list"
         case status = "current_info"
         case play = "play_single_song"
+        case resume = "play"
         case pause = "pause"
         case stop = "stop"
+        case volume = "set_volume_main"
     }
 
-    private func request(_ command: Command, songID: Int? = nil, rootIdentity: Bool = false) async throws -> Data {
+    /// Keep all commands on the versioned local API, with validated parameters.
+    func endpoint(_ command: Command, songID: Int? = nil, volume: Int? = nil, rootIdentity: Bool = false) throws -> URL {
         var url = URLComponents()
         url.scheme = "http"
         url.host = address
@@ -76,8 +81,16 @@ struct ENSPIRECatalog {
             var query = [URLQueryItem(name: "group", value: "built_in_songs")]
             if let songID { query.append(URLQueryItem(name: "id", value: String(songID))) }
             url.queryItems = query
+        } else if command == .volume {
+            guard let volume, (0...100).contains(volume) else { throw Failure.invalidVolume }
+            url.queryItems = [URLQueryItem(name: "_v", value: String(volume))]
         }
         guard let endpoint = url.url else { throw Failure.invalidAddress }
+        return endpoint
+    }
+
+    private func request(_ command: Command, songID: Int? = nil, volume: Int? = nil, rootIdentity: Bool = false) async throws -> Data {
+        let endpoint = try self.endpoint(command, songID: songID, volume: volume, rootIdentity: rootIdentity)
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 10
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -155,8 +168,11 @@ struct ENSPIRECatalog {
             guard let n, n.isFinite, n >= 0 else { return nil }
             return n / 1000
         }
+        let rawVolume = (value["volume_main"] as? Int) ?? Int(string(value["volume_main"]))
+        let mainVolume = rawVolume.flatMap { (0...100).contains($0) ? $0 : nil }
         return Playback(title: string(value["song_title"]), artist: string(value["song_artist"]), state: state,
-                        positionSeconds: seconds(value["playback_position"]), lengthSeconds: seconds(value["song_length"]))
+                        positionSeconds: seconds(value["playback_position"]), lengthSeconds: seconds(value["song_length"]),
+                        mainVolume: mainVolume)
     }
 
     // Transport commands on documented firmware return an empty response.
@@ -186,6 +202,8 @@ struct ENSPIRECatalog {
     }
     func pause() async throws { try Self.verifyTransport(await request(.pause)) }
     func stop() async throws { try Self.verifyTransport(await request(.stop)) }
+    func resume() async throws { try Self.verifyTransport(await request(.resume)) }
+    func setMainVolume(_ volume: Int) async throws { try Self.verifyTransport(await request(.volume, volume: volume)) }
 }
 
 // Measured by the same CoreMIDI input parser that drives the live staff.
