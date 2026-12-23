@@ -398,6 +398,20 @@ struct ENSPIREVisualHistory: Equatable {
             }
         return Array(eligible.suffix(128))
     }
+    // A compact phrase preview, rather than a permanent score of manual playing.
+    // Keep an older attack only when that same pitch is still physically held.
+    static func staffAttacks(held: Set<Int>, attacks: [ENSPIREVisualAttack], now: Double,
+                             retention: Double = 1.5) -> [ENSPIREVisualAttack] {
+        let eligible = attacks.filter { now >= $0.receivedAt && (21...108).contains($0.pitch) }
+        var latestHeld = Set<Int>()
+        var visible: [ENSPIREVisualAttack] = []
+        for attack in eligible.reversed() {
+            let recent = now - attack.receivedAt <= retention
+            let newestHeld = held.contains(attack.pitch) && latestHeld.insert(attack.pitch).inserted
+            if recent || newestHeld { visible.append(attack) }
+        }
+        return Array(visible.reversed())
+    }
     static func visiblePitches(held: Set<Int>, attacks: [ENSPIREVisualAttack], now: Double,
                                minimumFlash: Double = 0.18) -> Set<Int> {
         // Key highlights linger briefly to make even extremely short attacks
