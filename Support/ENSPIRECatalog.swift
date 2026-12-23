@@ -8,7 +8,7 @@ import FoundationNetworking
 
 // The ENSPIRE's versioned local API exposes catalogue metadata and transport,
 // not the music file or note stream. Never infer notes from a song title.
-struct ENSPIRECatalog {
+struct ENSPIRECatalog: Sendable {
     enum Failure: LocalizedError {
         case invalidAddress, invalidResponse, unidentifiedDevice, refused, noSongs, invalidVolume
         case unexpectedHTTPStatus(Int)
@@ -29,9 +29,78 @@ struct ENSPIRECatalog {
         }
     }
 
-    struct Song: Identifiable, Equatable {
+    struct Song: Identifiable, Equatable, Sendable {
         let id: Int
         let title: String
+        let artist: String
+        let category: String?
+        init(id: Int, title: String, artist: String = "", category: String? = nil) {
+            self.id = id; self.title = title; self.artist = artist; self.category = category
+        }
+        func inCategory(_ category: String?) -> Song {
+            Song(id: id, title: title, artist: artist, category: category)
+        }
+    }
+
+    struct Album: Identifiable, Equatable, Sendable {
+        let id: Int
+        let title: String
+    }
+    struct SongSection: Identifiable, Equatable {
+        let title: String
+        let songs: [Song]
+        var id: String { title }
+    }
+
+    // Sort only the browse presentation; never renumber the device's song IDs.
+    static func sortedSongs(_ songs: [Song], search: String = "") -> [Song] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        func matches(_ text: String) -> Bool {
+            text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+        return songs.filter { song in
+            query.isEmpty || matches(song.title) || matches(song.artist) || matches(song.category ?? "")
+        }.sorted { a, b in
+            let order = a.title.localizedStandardCompare(b.title)
+            if order != .orderedSame { return order == .orderedAscending }
+            return a.id < b.id
+        }
+    }
+    static func songSections(_ songs: [Song], search: String = "") -> [SongSection] {
+        let groups = Dictionary(grouping: sortedSongs(songs, search: search)) { $0.category ?? "Uncategorized" }
+        return groups.keys.sorted { a, b in
+            if a == "Uncategorized" { return false }
+            if b == "Uncategorized" { return true }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }.map { SongSection(title: $0, songs: groups[$0] ?? []) }
+    }
+
+    // Reference layout observed on the standard 500-song ENSPIRE catalogue:
+    // https://github.com/reubenbijl/aiodisklavier/blob/main/docs/enspire-api.md
+    // Require all IDs plus independently recognizable titles across two albums
+    // before applying these ranges. Other catalogues must use their own albums.
+    static func standardFactoryCatalogue(_ songs: [Song]) -> [Song]? {
+        guard songs.count == 500, Set(songs.map(\.id)) == Set(1...500) else { return nil }
+        let byID = Dictionary(uniqueKeysWithValues: songs.map { ($0.id, $0.title) })
+        let anchors = [1: "Angel", 37: "Moon River", 257: "Turkish March", 297: "Clair de lune"]
+        guard anchors.allSatisfy({ id, title in
+            byID[id]?.compare(title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }) else { return nil }
+        let ranges: [(ClosedRange<Int>, String)] = [
+            (1...64, "Pop"), (65...74, "Rock"), (75...131, "Jazz"),
+            (132...141, "R&B / Soul"), (142...191, "Classical"),
+            (192...204, "Country"), (205...231, "Holidays"), (232...249, "Soundtrack"),
+            (250...299, "50 Greats for the Piano"), (300...489, "Lesson"), (490...500, "SmartKey")
+        ]
+        return songs.map { song in song.inCategory(ranges.first { $0.0.contains(song.id) }?.1) }
+    }
+    static func assignAlbums(_ songs: [Song], memberships: [Int: [String]]) -> [Song] {
+        // Only a unique album membership is used. Do not lose or mislabel
+        // tracks if a category read fails, is ambiguous or contains new IDs.
+        songs.map { song in
+            let categories = Set((memberships[song.id] ?? []).filter { !$0.isEmpty })
+            return song.inCategory(categories.count == 1 ? categories.first : song.category)
+        }
     }
 
     struct Device: Equatable, Sendable {
@@ -71,6 +140,8 @@ struct ENSPIRECatalog {
         case identity = "static_info"
         case midiSettings = "settings.json"
         case catalogue = "get_song_list"
+        case albums = "get_album_list"
+        case albumSongs = "get_song_list_in_album"
         case status = "current_info"
         case play = "play_single_song"
         case resume = "play"
@@ -80,14 +151,18 @@ struct ENSPIRECatalog {
     }
 
     /// Keep all commands on the versioned local API, with validated parameters.
-    func endpoint(_ command: Command, songID: Int? = nil, volume: Int? = nil, rootIdentity: Bool = false) throws -> URL {
+    func endpoint(_ command: Command, songID: Int? = nil, albumID: Int? = nil, volume: Int? = nil, rootIdentity: Bool = false) throws -> URL {
         var url = URLComponents()
         url.scheme = "http"
         url.host = address
         url.path = command == .midiSettings ? "/ctrl/settings.json" : (rootIdentity && command == .identity ? "/" : "/api/1.0/" + command.rawValue)
-        if command == .catalogue || command == .play {
+        if command == .catalogue || command == .play || command == .albums || command == .albumSongs {
             var query = [URLQueryItem(name: "group", value: "built_in_songs")]
             if let songID { query.append(URLQueryItem(name: "id", value: String(songID))) }
+            if command == .albumSongs {
+                guard let albumID, albumID > 0 else { throw Failure.invalidResponse }
+                query.append(URLQueryItem(name: "album_id", value: String(albumID)))
+            }
             url.queryItems = query
         } else if command == .volume {
             guard let volume, (0...100).contains(volume) else { throw Failure.invalidVolume }
@@ -97,8 +172,8 @@ struct ENSPIRECatalog {
         return endpoint
     }
 
-    private func request(_ command: Command, songID: Int? = nil, volume: Int? = nil, rootIdentity: Bool = false, timeout: TimeInterval = 10) async throws -> Data {
-        let endpoint = try self.endpoint(command, songID: songID, volume: volume, rootIdentity: rootIdentity)
+    private func request(_ command: Command, songID: Int? = nil, albumID: Int? = nil, volume: Int? = nil, rootIdentity: Bool = false, timeout: TimeInterval = 10) async throws -> Data {
+        let endpoint = try self.endpoint(command, songID: songID, albumID: albumID, volume: volume, rootIdentity: rootIdentity)
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -161,10 +236,24 @@ struct ENSPIRECatalog {
             let id = (row["song_id"] as? Int) ?? Int(string(row["song_id"]))
             let title = string(row["song_title"])
             guard let id, id > 0, !title.isEmpty, seen.insert(id).inserted else { continue }
-            songs.append(Song(id: id, title: title))
+            songs.append(Song(id: id, title: title, artist: string(row["song_artist"])))
         }
         guard !songs.isEmpty else { throw Failure.noSongs }
         return songs
+    }
+
+    static func decodeAlbums(_ data: Data) throws -> [Album] {
+        let value = try object(data)
+        guard string(value["status"]) == "ok", let rows = value["album_list"] as? [[String: Any]] else {
+            throw Failure.invalidResponse
+        }
+        var seen = Set<Int>()
+        return rows.compactMap { row in
+            let id = (row["album_id"] as? Int) ?? Int(string(row["album_id"]))
+            let title = string(row["album_title"])
+            guard let id, id > 0, !title.isEmpty, title != "(Root)", seen.insert(id).inserted else { return nil }
+            return Album(id: id, title: title)
+        }
     }
 
     static func decodePlayback(_ data: Data) throws -> Playback {
@@ -325,7 +414,37 @@ struct ENSPIRECatalog {
     func midiRouting() async throws -> String {
         try Self.decodeMIDIRouting(await request(.midiSettings, timeout: 3))
     }
-    func songs() async throws -> [Song] { try Self.decodeCatalogue(await request(.catalogue)) }
+    func songs() async throws -> [Song] {
+        let base = try Self.decodeCatalogue(await request(.catalogue))
+        // Match the fixed catalogue first for an immediate categorized view.
+        if let standard = Self.standardFactoryCatalogue(base) { return Self.sortedSongs(standard) }
+        // On varying firmware, read the actual album membership. A failure
+        // leaves every original song available in the alphabetical list.
+        let albums = (try? Self.decodeAlbums(await request(.albums, timeout: 2))) ?? []
+        guard !albums.isEmpty else { return Self.sortedSongs(base) }
+        var memberships: [Int: [String]] = [:]
+        let candidates = Array(albums.prefix(24))
+        // At most three simultaneous read-only requests to the piano.
+        for start in stride(from: 0, to: candidates.count, by: 3) {
+            if Task.isCancelled { break }
+            let batch = candidates[start..<min(start + 3, candidates.count)]
+            let results = await withTaskGroup(of: (String, [Song]).self) { group in
+                for album in batch {
+                    group.addTask {
+                        let tracks = (try? Self.decodeCatalogue(await self.request(.albumSongs, albumID: album.id, timeout: 2))) ?? []
+                        return (album.title, tracks)
+                    }
+                }
+                var results: [(String, [Song])] = []
+                for await result in group { results.append(result) }
+                return results
+            }
+            for (category, tracks) in results {
+                for song in tracks { memberships[song.id, default: []].append(category) }
+            }
+        }
+        return Self.sortedSongs(Self.assignAlbums(base, memberships: memberships))
+    }
     func playback() async throws -> Playback { try Self.decodePlayback(await request(.status)) }
     func play(_ song: Song) async throws {
         guard song.id > 0 else { throw Failure.invalidResponse }
