@@ -164,6 +164,11 @@ workflows:
               let meters: [ScoreTiming.Meter]
               let anchors: [Anchor]
               let lastBeat: Double
+              let standardTrackEndings: Bool
+              var quality: PerformanceQuality {
+                  PerformanceQuality.assess(pedals: pedals, notes: notes.map { $0.span },
+                                            standardTrackEndings: standardTrackEndings)
+              }
               var trackCount: Int { Set(notes.map { $0.track }).count }
               private static func fail(_ message: String) -> NSError {
                   NSError(domain: "PianoMentor MIDI", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -251,7 +256,8 @@ workflows:
                       }
                   }
                   let anchors = beatPoints.sorted().compactMap { beat in seconds(beat).map { Anchor(beat: beat, seconds: $0) } }
-                  return ImportedMIDI(notes: notes, pedals: pedals, meters: ScoreTiming.meters(in: data), anchors: anchors, lastBeat: lastBeat)
+                  return ImportedMIDI(notes: notes, pedals: pedals, meters: ScoreTiming.meters(in: data), anchors: anchors, lastBeat: lastBeat,
+                                      standardTrackEndings: PerformanceQuality.hasStandardTrackEndings(data))
               }
               func seconds(at beat: Double) -> Double {
                   Self.seconds(at: beat, anchors: anchors)
@@ -290,6 +296,78 @@ workflows:
                   if let result = assignment(Dictionary(grouping: notes, by: { $0.track }), key: { $0.track }) { return result }
                   if let result = assignment(Dictionary(grouping: notes, by: { UInt32($0.span.channel) }), key: { UInt32($0.span.channel) }) { return result }
                   return notes.map { $0.span.pitch < 60 ? 0 : 1 }
+              }
+          }
+
+          // File integrity and performed pedal data are separate from musical completeness.
+          // A valid SMF may still be an excerpt. Never claim its entire composition is present
+          // solely because note events and End-of-Track markers exist.
+          struct PerformanceQuality: Equatable, Sendable {
+              enum Sustain: Int, Equatable, Sendable { case original, incomplete, absent }
+              let sustain: Sustain
+              let standardTrackEndings: Bool
+              var preferred: Bool { standardTrackEndings && sustain == .original }
+              var rank: Int { standardTrackEndings ? sustain.rawValue : 3 }
+              var label: String {
+                  if !standardTrackEndings { return "MIDI structure needs review" }
+                  switch sustain {
+                  case .original: return "Original sustain"
+                  case .incomplete: return "Pedal data needs review"
+                  case .absent: return "No original sustain"
+                  }
+              }
+              // Count a real CC64 press followed by a later release on that channel;
+              // zero-value resets and simultaneous press/release do not pass.
+              // Positive durations must overlap the musical passage, not boilerplate.
+              static func assess(pedals: [MechanicalPlanner.Pedal], notes: [MechanicalPlanner.Note],
+                                 standardTrackEndings: Bool) -> Self {
+                  let start = notes.map(\.start).min() ?? 0
+                  let end = notes.map(\.end).max() ?? 0
+                  let sorted = pedals.enumerated().sorted {
+                      $0.element.time == $1.element.time ? $0.offset < $1.offset : $0.element.time < $1.element.time
+                  }
+                  var down: [UInt8: Double] = [:]
+                  var foundPress = false
+                  var foundCycle = false
+                  for item in sorted {
+                      let event = item.element
+                      guard event.channel != 9, event.time.isFinite, event.time >= 0 else { continue }
+                      if event.value > 0 { foundPress = true }
+                      if event.value >= 64 {
+                          if down[event.channel] == nil { down[event.channel] = event.time }
+                      } else if let pressed = down.removeValue(forKey: event.channel) {
+                          if min(end, event.time) > max(start, pressed) { foundCycle = true }
+                      }
+                  }
+                  let result: Sustain = foundCycle ? .original : (foundPress ? .incomplete : .absent)
+                  return .init(sustain: result, standardTrackEndings: standardTrackEndings)
+              }
+              // Complement the production AudioToolbox parse with declared chunk bounds
+              // and conventional terminating bytes. Unusual files stay available but
+              // are not preferred. This check is not a score-completeness certification.
+              static func hasStandardTrackEndings(_ data: Data) -> Bool {
+                  guard data.count >= 14, data.count <= 32 * 1024 * 1024 else { return false }
+                  let bytes = [UInt8](data)
+                  func number(_ offset: Int, _ count: Int) -> Int {
+                      var n = 0
+                      for i in offset..<(offset + count) { n = (n << 8) | Int(bytes[i]) }
+                      return n
+                  }
+                  guard Array(bytes[0..<4]) == [77,84,104,100] else { return false }
+                  let header = number(4,4)
+                  guard header >= 6, header <= bytes.count - 8 else { return false }
+                  let tracks = number(10,2)
+                  guard tracks > 0 else { return false }
+                  var p = 8 + header
+                  for _ in 0..<tracks {
+                      guard p <= bytes.count - 8, Array(bytes[p..<(p+4)]) == [77,84,114,107] else { return false }
+                      let length = number(p+4,4)
+                      p += 8
+                      guard length >= 4, length <= bytes.count - p else { return false }
+                      p += length
+                      guard Array(bytes[(p-3)..<p]) == [255,47,0] else { return false }
+                  }
+                  return p == bytes.count
               }
           }
 
@@ -1109,6 +1187,7 @@ workflows:
               @Published var mechanicalLegacyPackets = false { didSet { saveOutputProfile() } }
               @Published private(set) var songDisplayID = UUID()
               @Published private(set) var scoreOriginalSustainEvents: Int? = nil
+              @Published private(set) var scorePerformanceQuality: PerformanceQuality? = nil
               @Published private(set) var scoreGroups: [[Int]] = []
               @Published private(set) var scorePosition = -1
               @Published private(set) var scoreDurations: [[Double]] = []
@@ -1189,6 +1268,7 @@ workflows:
                   outputAttempts = 0; outputFailures = 0; outputAttacks = 0; outputReleases = 0; outputPedalMessages = 0
                   scoreTimeAnchors = []
                   scoreOriginalSustainEvents = nil
+                  scorePerformanceQuality = nil
                   scoreGroups = []
                   scoreDurations = []
                   scorePosition = -1
@@ -1218,6 +1298,7 @@ workflows:
                   var noteSpans: [MechanicalPlanner.Note] = []
                   scoreTimeAnchors = song.anchors
                   scoreOriginalSustainEvents = song.pedals.count
+                  scorePerformanceQuality = song.quality
                   var pedalEvents = song.pedals
                   let inferredHands = song.handAssignments()
                   let bundledBach = url.lastPathComponent == "Bach - Prelude in C BWV 846.mid"
@@ -1881,6 +1962,7 @@ workflows:
               struct SavedFile: Sendable {
                   let url: URL
                   let added: Bool
+                  let quality: PerformanceQuality
               }
               struct ImportSummary: Sendable {
                   var files: [SavedFile] = []
@@ -1895,6 +1977,8 @@ workflows:
                       if added > 0 { parts.append("\(added) new " + (added == 1 ? "piece" : "pieces") + " added") }
                       if existing > 0 { parts.append("\(existing) already in your library") }
                       if !failures.isEmpty { parts.append("\(failures.count) could not be imported") }
+                      let preferred = files.filter { $0.quality.preferred }.count
+                      parts.append("\(preferred) with original sustain · \(files.count - preferred) secondary")
                       return parts.joined(separator: " · ")
                   }
               }
@@ -1963,11 +2047,15 @@ workflows:
                   try fm.createDirectory(at: destination, withIntermediateDirectories: true)
                   var target = destination.appendingPathComponent(basename)
                   if fm.fileExists(atPath: target.path) {
-                      if (try? Data(contentsOf: target)) == data { return SavedFile(url: target, added: false) }
+                      if (try? Data(contentsOf: target)) == data {
+                          return SavedFile(url: target, added: false, quality: try ImportedMIDI.read(target).quality)
+                      }
                       let digest = SHA256.hash(data: data).map { String(format: "%02x", Int($0)) }.joined()
                       let stem = (basename as NSString).deletingPathExtension
                       target = destination.appendingPathComponent(String(stem.prefix(100)) + " [" + String(digest.prefix(16)) + "]." + (basename as NSString).pathExtension.lowercased())
-                      if (try? Data(contentsOf: target)) == data { return SavedFile(url: target, added: false) }
+                      if (try? Data(contentsOf: target)) == data {
+                          return SavedFile(url: target, added: false, quality: try ImportedMIDI.read(target).quality)
+                      }
                       if fm.fileExists(atPath: target.path) { throw problem("Conflicting MIDI filename") }
                   }
                   // Validate the same bytes we will save, rather than a different revision
@@ -1975,9 +2063,9 @@ workflows:
                   let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mid")
                   defer { try? fm.removeItem(at: temp) }
                   try data.write(to: temp, options: .atomic)
-                  _ = try ImportedMIDI.read(temp)
+                  let parsed = try ImportedMIDI.read(temp)
                   try data.write(to: target, options: .atomic)
-                  return SavedFile(url: target, added: true)
+                  return SavedFile(url: target, added: true, quality: parsed.quality)
               }
               // A user supplies the direct file URL; do not scrape or redistribute third-party music.
               static func download(_ address: String) async throws -> SavedFile {
@@ -2553,6 +2641,7 @@ workflows:
               @State private var showDownloadSources = false
               @State private var downloadAddress = ""
               @State private var downloadBusy = false
+              @State private var secondaryDownload: URL?
               @State private var downloadMessage = ""
               @AppStorage("midiUserPlaylists") private var playlistJSON = "{}"
               @State private var selectedPlaylist = ""
@@ -2605,6 +2694,7 @@ workflows:
               private func downloadMIDI() {
                   guard !libraryBusy else { return }
                   let address = downloadAddress
+                  secondaryDownload = nil
                   downloadBusy = true
                   downloadMessage = "Downloading…"
                   Task {
@@ -2612,24 +2702,90 @@ workflows:
                           let file = try await MIDILibraryStore.download(address)
                           refreshSongs()
                           downloadAddress = ""
-                          downloadMessage = file.added ? "Saved to your offline library." : "Already in your library."
-                          if !midi.isPlaying {
-                              showDownloadSources = false
-                              if page != .midi { navigate(.midi) }
-                              librarySource = "all"
-                              composerFilter = ""
-                              songSearch = ""
-                              selectedPlaylist = ""
-                              favoritesOnly = false
-                              addToRepertoireIfRoom(file.url)
-                              openSong(file.url)
+                          downloadMessage = (file.added ? "Saved to your offline library." : "Already in your library.") + " " + file.quality.label
+                          importMessage = downloadMessage
+                          if file.quality.preferred {
+                              openDownloadedSong(file.url)
+                          } else {
+                              secondaryDownload = file.url
+                              downloadMessage += ". Saved as a secondary choice; you can open it or find a version with original sustain."
+                              importMessage = downloadMessage
                           }
                       } catch { downloadMessage = error.localizedDescription }
                       downloadBusy = false
                   }
               }
+              private func openDownloadedSong(_ url: URL) {
+                  guard !midi.isPlaying && !midi.isGuiding else { return }
+                  secondaryDownload = nil
+                  showDownloadSources = false
+                  if page != .midi { navigate(.midi) }
+                  librarySource = "all"; composerFilter = ""; songSearch = ""; selectedPlaylist = ""; favoritesOnly = false
+                  if pedalFilter == "only" { pedalFilter = "preferred" }
+                  addToRepertoireIfRoom(url)
+                  openSong(url)
+              }
               @State private var importingMIDI = false
               @State private var importedSongs: [URL] = []
+              @AppStorage("preferOriginalSustainFilter") private var pedalFilter = "preferred"
+              private struct CheckedPiece: Sendable {
+                  let fingerprint: String
+                  let quality: PerformanceQuality?
+                  let duration: Double?
+              }
+              @State private var musicQuality: [URL: CheckedPiece] = [:]
+              @State private var qualityScanID = UUID()
+              @State private var pendingQualityInputs: [URL: String] = [:]
+              @State private var qualityScanBusy = false
+
+              // Audit the actual offline bytes without delaying navigation or playback.
+              // A new scan invalidates old results; unchanged files are not reparsed.
+              private func refreshQuality() {
+                  let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+                  let inputs = Dictionary(uniqueKeysWithValues: importedSongs.map { url in
+                      let values = try? url.resourceValues(forKeys: keys)
+                      let fingerprint = "\(values?.fileSize ?? -1):\(values?.contentModificationDate?.timeIntervalSince1970 ?? -1)"
+                      return (url, fingerprint)
+                  })
+                  if qualityScanBusy && inputs == pendingQualityInputs { return }
+                  let missing = inputs.filter { musicQuality[$0.key]?.fingerprint != $0.value }
+                  musicQuality = musicQuality.filter { inputs[$0.key] == $0.value.fingerprint }
+                  let scan = UUID()
+                  qualityScanID = scan
+                  pendingQualityInputs = inputs
+                  qualityScanBusy = !missing.isEmpty
+                  guard !missing.isEmpty else { return }
+                  Task {
+                      let results = await Task.detached(priority: .utility) {
+                          var checks: [URL: CheckedPiece] = [:]
+                          for (url, fingerprint) in missing {
+                              if let song = try? ImportedMIDI.read(url) {
+                                  checks[url] = CheckedPiece(fingerprint: fingerprint, quality: song.quality,
+                                                            duration: song.anchors.last?.seconds)
+                              } else {
+                                  checks[url] = CheckedPiece(fingerprint: fingerprint, quality: nil, duration: nil)
+                              }
+                          }
+                          return checks
+                      }.value
+                      guard qualityScanID == scan else { return }
+                      musicQuality.merge(results, uniquingKeysWith: { _, new in new })
+                      qualityScanBusy = false
+                  }
+              }
+              private func qualityLabel(_ song: URL) -> String {
+                  guard let checked = musicQuality[song] else { return "Checking MIDI…" }
+                  guard let quality = checked.quality else { return "Unreadable MIDI" }
+                  if let seconds = checked.duration, seconds.isFinite, seconds >= 0 {
+                      let total = Int(min(seconds.rounded(), 86_400_000))
+                      return quality.label + String(format: " · %d:%02d", total / 60, total % 60)
+                  }
+                  return quality.label
+              }
+              private func qualityRank(_ song: URL) -> Int {
+                  guard let checked = musicQuality[song] else { return 4 }
+                  return checked.quality?.rank ?? 5
+              }
               @State private var importError = ""
               private var musicFolder: URL {
                   MIDILibraryStore.folder
@@ -2648,6 +2804,7 @@ workflows:
                   importedSongs = unique.values.sorted {
                       $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
                   }
+                  refreshQuality()
                   // Seed only existing personal imports once, never auto-fill the test catalogue.
                   if !repertoireInitialized {
                       saveRepertoire(Array(importedSongs.filter { classicalTrack($0) == nil }.prefix(5)).map(\.lastPathComponent))
@@ -2677,7 +2834,8 @@ workflows:
                           if page == .midi, !midi.isPlaying, result.files.count == 1, result.failures.isEmpty, let file = result.files.first {
                               addToRepertoireIfRoom(file.url)
                               openSong(file.url)
-                          } else if page == .midi, selectedSong == nil, !midi.isPlaying, let song = result.files.first?.url {
+                          } else if page == .midi, selectedSong == nil, !midi.isPlaying,
+                                    let song = (result.files.first(where: { $0.quality.preferred }) ?? result.files.first)?.url {
                               selectedSong = song
                               midi.prepareSong(song)
                           }
@@ -2794,7 +2952,7 @@ workflows:
               private var filteredSongs: [URL] {
                   let members = playlists[selectedPlaylist] ?? []
                   let songs = selectedPlaylist.isEmpty ? importedSongs : members.compactMap { name in importedSongs.first { $0.lastPathComponent == name } }
-                  return songs.filter { song in
+                  let matching = songs.filter { song in
                       let track = classicalTrack(song)
                       let sourceMatches = librarySource == "all" ||
                           (librarySource == "classical" && track != nil) ||
@@ -2803,7 +2961,14 @@ workflows:
                       return sourceMatches && composerMatches &&
                           (!favoritesOnly || favoriteNames.contains(song.lastPathComponent)) &&
                           (songSearch.isEmpty || displaySongName(song).localizedCaseInsensitiveContains(songSearch) ||
-                           song.lastPathComponent.localizedCaseInsensitiveContains(songSearch))
+                           song.lastPathComponent.localizedCaseInsensitiveContains(songSearch)) &&
+                          (pedalFilter != "only" || musicQuality[song]?.quality?.preferred == true)
+                  }
+                  if pedalFilter != "preferred" { return matching }
+                  return matching.sorted { a, b in
+                      let left = qualityRank(a), right = qualityRank(b)
+                      if left != right { return left < right }
+                      return displaySongName(a).localizedStandardCompare(displaySongName(b)) == .orderedAscending
                   }
               }
               private func openSong(_ song: URL) {
@@ -2873,9 +3038,9 @@ workflows:
                               Text("\(Int(midi.songTempo * 100))%").monospacedDigit()
                           }
 
-                          if let count = midi.scoreOriginalSustainEvents {
-                              Label(count > 0 ? "Original sustain: \(count) MIDI events" : "No original sustain data",
-                                    systemImage: count > 0 ? "checkmark.circle" : "info.circle")
+                          if let count = midi.scoreOriginalSustainEvents, let quality = midi.scorePerformanceQuality {
+                              Label(quality.label + (count > 0 ? " · \(count) CC64 events" : ""),
+                                    systemImage: quality.preferred ? "checkmark.circle" : "info.circle")
                                   .font(.caption).foregroundStyle(.secondary)
                           }
                           Toggle("Add pedal when MIDI has none", isOn: $midi.assistedSustain)
@@ -3026,6 +3191,12 @@ workflows:
                               Text("\(currentRepertoire.count) of 5 repertoire slots used. Tap + to add a piece or ✓ to remove it. Tap a title to open it.")
                                   .font(.caption).foregroundStyle(.secondary)
                               musicSourceControls
+                              Picker("Pedal preference", selection: $pedalFilter) {
+                                  Text("Prefer original sustain").tag("preferred")
+                                  Text("Original sustain only").tag("only")
+                                  Text("All pieces").tag("all")
+                              }
+                              if qualityScanBusy { ProgressView("Checking MIDI performances…").font(.caption) }
                           HStack {
                               Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                               TextField("Search songs", text: $songSearch)
@@ -3050,7 +3221,11 @@ workflows:
                                   Button { openSong(song); showLibraryBrowser = false } label: {
                                       HStack(spacing: 8) {
                                           Image(systemName: selectedSong == song ? "music.note.list" : "music.note")
-                                          Text(displaySongName(song)).multilineTextAlignment(.leading)
+                                          VStack(alignment: .leading, spacing: 3) {
+                                              Text(displaySongName(song)).multilineTextAlignment(.leading)
+                                              Text(qualityLabel(song)).font(.caption2)
+                                                  .foregroundStyle(musicQuality[song]?.quality?.preferred == true ? Color.green : Color.secondary)
+                                          }
                                           Spacer(minLength: 0)
                                           Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                                       }.contentShape(Rectangle())
@@ -3080,7 +3255,10 @@ workflows:
                               }
                               .listRowBackground(selectedSong == song ? Color.blue.opacity(0.10) : nil)
                           }
-                          if filteredSongs.isEmpty { Text("No matching MIDI songs").font(.caption).foregroundStyle(.secondary) }
+                          if filteredSongs.isEmpty && !qualityScanBusy {
+                              Text(pedalFilter == "only" ? "No matching pieces with original sustain. Choose Prefer original sustain to see secondary choices." : "No matching MIDI songs")
+                                  .font(.caption).foregroundStyle(.secondary)
+                          }
                           }
                       }
                       .listStyle(.insetGrouped)
@@ -4043,10 +4221,15 @@ workflows:
                                   TextField("https://…/song.mid", text: $downloadAddress)
                                       .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                                   Button { downloadMIDI() } label: {
-                                      if downloadBusy { ProgressView() } else { Label("Download and open", systemImage: "arrow.down.circle.fill") }
+                                      if downloadBusy { ProgressView() } else { Label("Download and check", systemImage: "arrow.down.circle.fill") }
                                   }.disabled(downloadAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || libraryBusy)
                                   if !downloadMessage.isEmpty { Text(downloadMessage).font(.caption).foregroundStyle(.secondary) }
-                                  Text("Paste a direct HTTPS link to a MIDI file you are permitted to download, not a web page. The piece is saved to your offline library.").font(.caption).foregroundStyle(.secondary)
+                                  if let secondaryDownload {
+                                      Button("Open secondary piece") { openDownloadedSong(secondaryDownload) }
+                                          .disabled(libraryBusy || midi.isGuiding)
+                                  }
+                                  Text("Paste a direct HTTPS link to a permitted, preferably full-length piano MIDI performance. The file is checked for readable notes, standard track endings and original sustain. Versions without usable sustain remain secondary choices. Confirm the full work or movement at its source.")
+                                      .font(.caption).foregroundStyle(.secondary)
                               }
                               Section("Already downloaded?") {
                                   Text("In Safari, download the MIDI file. In Files, look under Downloads or Recents. If you have a ZIP collection, tap the ZIP in Files to extract it first.")
@@ -5113,6 +5296,18 @@ workflows:
                   func near(_ a: Double, _ b: Double) { precondition(abs(a-b) < 0.00001, "\(a) != \(b)") }
                   let song = try ImportedMIDI.read(URL(fileURLWithPath: "/tmp/pm-format1.mid"))
                   precondition(song.notes.count == 5 && song.trackCount == 2 && song.pedals.count == 4)
+                  precondition(song.quality.preferred && song.standardTrackEndings)
+                  let noteSpans = song.notes.map { $0.span }
+                  precondition(PerformanceQuality.assess(pedals: [.init(time: 0, value: 0, channel: 0)],
+                      notes: noteSpans, standardTrackEndings: true).sustain == .absent)
+                  precondition(PerformanceQuality.assess(pedals: [.init(time: 0, value: 127, channel: 0)],
+                      notes: noteSpans, standardTrackEndings: true).sustain == .incomplete)
+                  precondition(PerformanceQuality.assess(pedals: [.init(time: 0, value: 127, channel: 0), .init(time: 0, value: 0, channel: 0)],
+                      notes: noteSpans, standardTrackEndings: true).sustain == .incomplete)
+                  precondition(!PerformanceQuality.assess(pedals: song.pedals, notes: noteSpans, standardTrackEndings: false).preferred)
+                  let validData = try Data(contentsOf: URL(fileURLWithPath: "/tmp/pm-format1.mid"))
+                  precondition(PerformanceQuality.hasStandardTrackEndings(validData))
+                  precondition(!PerformanceQuality.hasStandardTrackEndings(Data(validData.dropLast())))
                   let left = song.notes.first { $0.span.pitch == 48 }!
                   near(left.span.start, 0); near(left.span.end, 1.5); near(left.duration, 2)
                   let right = song.notes.first { $0.span.pitch == 72 }!
@@ -5151,6 +5346,7 @@ workflows:
                   near(sustain.last!.0, 2.5)
                   let single = try ImportedMIDI.read(URL(fileURLWithPath: "/tmp/pm-format0.mid"))
                   precondition(single.notes.count == 2 && single.trackCount == 1)
+                  precondition(single.quality.sustain == .absent && single.standardTrackEndings)
                   near(single.notes.first!.span.end, 0.5)
                   let bundled = try FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: "PianoMentor", isDirectory: true), includingPropertiesForKeys: nil).filter {
                       ["mid", "midi"].contains($0.pathExtension.lowercased())
