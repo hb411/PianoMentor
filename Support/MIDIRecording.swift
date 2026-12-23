@@ -3,13 +3,13 @@ import Foundation
 // Standard MIDI format 0, 500 PPQN and 120 BPM => one tick per millisecond.
 // This records the incoming performance, not a Yamaha proprietary song catalogue.
 struct MIDIRecording {
-    struct Event {
+    struct Event: Equatable {
         let seconds: Double
         let status: UInt8
         let data1: UInt8
         let data2: UInt8
     }
-    static func encode(_ events: [Event], endTime: Double? = nil) -> Data {
+    static func encode(_ events: [Event], endTime: Double? = nil, tempoBPM: Double = 120) -> Data {
         func big(_ value: UInt32) -> [UInt8] {
             [UInt8(truncatingIfNeeded: value >> 24), UInt8(truncatingIfNeeded: value >> 16), UInt8(truncatingIfNeeded: value >> 8), UInt8(truncatingIfNeeded: value)]
         }
@@ -23,7 +23,10 @@ struct MIDIRecording {
         let sorted = events.enumerated().filter { $0.element.seconds.isFinite && $0.element.seconds >= 0 }.sorted {
             $0.element.seconds == $1.element.seconds ? $0.offset < $1.offset : $0.element.seconds < $1.element.seconds
         }
-        var track: [UInt8] = [0, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20]
+        let bpm = tempoBPM.isFinite ? min(300, max(30, tempoBPM)) : 120
+        let tempo = UInt32((60_000_000 / bpm).rounded())
+        let ticksPerSecond = 500_000_000 / Double(tempo)
+        var track: [UInt8] = [0, 0xFF, 0x51, 0x03, UInt8(truncatingIfNeeded: tempo >> 16), UInt8(truncatingIfNeeded: tempo >> 8), UInt8(truncatingIfNeeded: tempo)]
         var previous: UInt32 = 0
         var held: Set<UInt16> = []
         var pedalChannels: Set<UInt8> = []
@@ -31,7 +34,7 @@ struct MIDIRecording {
             let event = item.element
             let kind = event.status & 0xF0
             guard (kind >= 0x80 && kind <= 0xE0), event.data1 < 128, event.data2 < 128 else { continue }
-            let ms = UInt32(min(Double(0x0FFFFFFF), (event.seconds * 1000).rounded()))
+            let ms = UInt32(min(Double(0x0FFFFFFF), (event.seconds * ticksPerSecond).rounded()))
             track += vlq(ms - previous) + [event.status, event.data1]
             if kind != 0xC0 && kind != 0xD0 { track.append(event.data2) }
             previous = ms
@@ -47,7 +50,7 @@ struct MIDIRecording {
         }
         // Stop cannot leave a hanging note/pedal in an exported song.
         // If stopped with a note held, preserve the time until the user pressed Save.
-        let stopTick = endTime.flatMap { $0.isFinite && $0 >= 0 ? UInt32(min(Double(0x0FFFFFFF), ($0 * 1000).rounded())) : nil } ?? previous
+        let stopTick = endTime.flatMap { $0.isFinite && $0 >= 0 ? UInt32(min(Double(0x0FFFFFFF), ($0 * ticksPerSecond).rounded())) : nil } ?? previous
         var delta = max(previous, stopTick) - previous
         for key in held.sorted() {
             track += vlq(delta) + [0x80 | UInt8(key >> 8), UInt8(key & 0xFF), 0]
@@ -62,5 +65,152 @@ struct MIDIRecording {
         header += big(UInt32(track.count))
         header += track
         return Data(header)
+    }
+}
+
+
+// Non-destructive editor for files written by MIDIRecording, not arbitrary SMFs.
+struct MIDIRecordingEdit {
+    enum EditError: LocalizedError {
+        case unsupported, invalidNote, overlap
+        var errorDescription: String? {
+            switch self {
+            case .unsupported: return "This recording contains an unsupported or ambiguous MIDI event. The original is unchanged."
+            case .invalidNote: return "Choose a valid pitch, attack, start time and positive duration."
+            case .overlap: return "Two notes of the same pitch and MIDI channel overlap. Shorten or move one of them."
+            }
+        }
+    }
+    struct Note: Identifiable {
+        var id = UUID()
+        var pitch: Int
+        var channel: Int
+        var velocity: Int
+        var releaseVelocity: Int = 0
+        var start: Double
+        var duration: Double
+        fileprivate var attackOrder: Int = Int.max - 1
+        fileprivate var releaseOrder: Int = Int.max
+        init(pitch: Int, channel: Int = 0, velocity: Int = 75, start: Double, duration: Double, releaseVelocity: Int = 0, attackOrder: Int = Int.max - 1, releaseOrder: Int = Int.max) {
+            self.pitch = pitch; self.channel = channel; self.velocity = velocity
+            self.start = start; self.duration = duration; self.releaseVelocity = releaseVelocity
+            self.attackOrder = attackOrder; self.releaseOrder = releaseOrder
+        }
+        var name: String {
+            let names = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"]
+            return names[min(127, max(0, pitch)) % 12] + String(pitch / 12 - 1)
+        }
+    }
+    var notes: [Note] = []
+    private var other: [(Int, MIDIRecording.Event)] = []
+    private(set) var endTime: Double = 0
+    var bpm: Double = 120
+    var secondsPerBeat: Double { 60 / bpm }
+    var controllerEvents: [MIDIRecording.Event] { other.map { $0.1 } }
+    var sustainCount: Int { other.filter { $0.1.status & 0xF0 == 0xB0 && $0.1.data1 == 64 }.count }
+
+    init(data: Data) throws {
+        let bytes = Array(data)
+        let header: [UInt8] = [0x4D,0x54,0x68,0x64,0,0,0,6,0,0,0,1,1,0xF4,0x4D,0x54,0x72,0x6B]
+        guard bytes.count >= 33, bytes.count <= 8_000_000, Array(bytes.prefix(18)) == header else { throw EditError.unsupported }
+        let length = bytes[18..<22].reduce(0) { ($0 << 8) | Int($1) }
+        guard length == bytes.count - 22 else { throw EditError.unsupported }
+        var index = 22
+        func byte() throws -> UInt8 {
+            guard index < bytes.count else { throw EditError.unsupported }
+            defer { index += 1 }
+            return bytes[index]
+        }
+        func vlq() throws -> Int {
+            var value = 0
+            for _ in 0..<4 {
+                let b = try byte()
+                value = (value << 7) | Int(b & 0x7F)
+                if b & 0x80 == 0 { return value }
+            }
+            throw EditError.unsupported
+        }
+        guard try vlq() == 0, try byte() == 0xFF, try byte() == 0x51, try vlq() == 3 else { throw EditError.unsupported }
+        let high = try byte(), mid = try byte(), low = try byte()
+        let tempo = Int(high) << 16 | Int(mid) << 8 | Int(low)
+        guard (200_000...2_000_000).contains(tempo) else { throw EditError.unsupported }
+        bpm = 60_000_000 / Double(tempo)
+        let secondsPerTick = Double(tempo) / 500_000_000
+        var tick = 0
+        var order = 0
+        var held: [Int: Note] = [:]
+        var ended = false
+        while index < bytes.count {
+            tick += try vlq()
+            guard tick <= 0x0FFFFFFF else { throw EditError.unsupported }
+            let time = Double(tick) * secondsPerTick
+            let status = try byte()
+            if status == 0xFF {
+                guard try byte() == 0x2F, try vlq() == 0, index == bytes.count, held.isEmpty else { throw EditError.unsupported }
+                endTime = time
+                ended = true
+                break
+            }
+            let kind = status & 0xF0
+            guard (0x80...0xE0).contains(kind) else { throw EditError.unsupported }
+            let a = try byte()
+            let b: UInt8
+            if kind == 0xC0 || kind == 0xD0 { b = 0 } else { b = try byte() }
+            guard a < 128, b < 128 else { throw EditError.unsupported }
+            let channel = Int(status & 0x0F)
+            let key = channel * 128 + Int(a)
+            if kind == 0x90 && b > 0 {
+                guard held[key] == nil else { throw EditError.unsupported }
+                held[key] = Note(pitch: Int(a), channel: channel, velocity: Int(b), start: time, duration: 0, attackOrder: order)
+            } else if kind == 0x80 || kind == 0x90 {
+                if var n = held.removeValue(forKey: key) {
+                    n.duration = time - n.start
+                    n.releaseVelocity = Int(b)
+                    n.releaseOrder = order
+                    notes.append(n)
+                } else {
+                    other.append((order, .init(seconds: time, status: status, data1: a, data2: b)))
+                }
+            } else {
+                if kind == 0xB0 && (a == 120 || a == 123) && held.values.contains(where: { $0.channel == channel }) {
+                    throw EditError.unsupported
+                }
+                other.append((order, .init(seconds: time, status: status, data1: a, data2: b)))
+            }
+            order += 1
+        }
+        guard ended else { throw EditError.unsupported }
+        notes.sort { $0.attackOrder < $1.attackOrder }
+    }
+    func encode() throws -> Data {
+        guard bpm.isFinite, (30...300).contains(bpm) else { throw EditError.invalidNote }
+        let tick = Double((60_000_000 / bpm).rounded()) / 500_000_000
+        var lastEnd: [Int: (Double, Int)] = [:]
+        var ordered = other
+        for n in notes.sorted(by: { $0.start == $1.start ? $0.attackOrder < $1.attackOrder : $0.start < $1.start }) {
+            guard (0...127).contains(n.pitch), (0...15).contains(n.channel),
+                  (1...127).contains(n.velocity), (0...127).contains(n.releaseVelocity),
+                  n.start.isFinite, n.start >= 0, n.duration.isFinite, n.duration >= 0,
+                  (n.start + n.duration) / tick <= Double(0x0FFFFFFF) else { throw EditError.invalidNote }
+            let key = n.channel * 128 + n.pitch
+            let startTick = (n.start / tick).rounded()
+            let endTick = ((n.start + n.duration) / tick).rounded()
+            if let previous = lastEnd[key], startTick < previous.0 || (startTick == previous.0 && previous.1 >= n.attackOrder) { throw EditError.overlap }
+            lastEnd[key] = (endTick, n.releaseOrder)
+            let pitch = UInt8(n.pitch), channel = UInt8(n.channel)
+            ordered.append((n.attackOrder, .init(seconds: n.start, status: 0x90 | channel, data1: pitch, data2: UInt8(n.velocity))))
+            ordered.append((n.releaseOrder, .init(seconds: n.start + n.duration, status: 0x80 | channel, data1: pitch, data2: UInt8(n.releaseVelocity))))
+        }
+        let events = ordered.enumerated().sorted {
+            let a = ($0.element.1.seconds / tick).rounded(), b = ($1.element.1.seconds / tick).rounded()
+            if a != b { return a < b }
+            if $0.element.0 != $1.element.0 { return $0.element.0 < $1.element.0 }
+            return $0.offset < $1.offset
+        }.map { $0.element.1 }
+        // Normalize to the actual output tick to keep equal-tick event order stable.
+        let normalized = events.map {
+            MIDIRecording.Event(seconds: ($0.seconds / tick).rounded() * tick, status: $0.status, data1: $0.data1, data2: $0.data2)
+        }
+        return MIDIRecording.encode(normalized, endTime: endTime, tempoBPM: bpm)
     }
 }
