@@ -224,9 +224,12 @@ struct ENSPIREPlayerView: View {
                 } else {
                     TimelineView(.periodic(from: .now, by: 0.06)) { _ in
                         let attacks = receivedAttacks
-                        let pitches = livePitches(ProcessInfo.processInfo.systemUptime, attacks: attacks)
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let pitches = livePitches(now, attacks: attacks)
+                        let staffAttacks = ENSPIREVisualHistory.staffAttacks(
+                            held: unambiguous ? midi.activeNotes : [], attacks: attacks, now: now)
                         VStack(spacing: compact ? 3 : 5) {
-                            LivePitchStaff(notes: pitches, liveMode: false, recordedAttacks: attacks)
+                            LivePitchStaff(notes: pitches, liveMode: false, recordedAttacks: staffAttacks)
                                 .frame(maxWidth: .infinity, minHeight: 85, maxHeight: .infinity)
                                 .layoutPriority(1).clipped().allowsHitTesting(false)
                             KeyboardView(activeNotes: pitches, followNotes: pitches)
