@@ -5,6 +5,10 @@ import CoreMIDI
 /// Shows only actual incoming notes; never substitutes a matching title or
 /// retransmits notes, and never modifies any Yamaha MIDI I/O setting.
 struct ENSPIRELibraryView: View {
+    private let onSelectSong: ((ENSPIRECatalog, ENSPIRECatalog.Song) -> Void)?
+    init(onSelectSong: ((ENSPIRECatalog, ENSPIRECatalog.Song) -> Void)? = nil) {
+        self.onSelectSong = onSelectSong
+    }
     @EnvironmentObject private var midi: MIDIManager
     @Environment(\.dismiss) private var dismiss
     @AppStorage("enspireLocalAddress") private var address = ""
@@ -13,6 +17,7 @@ struct ENSPIRELibraryView: View {
     @State private var songs: [ENSPIRECatalog.Song] = []
     @State private var selectedID: Int?
     @State private var browse = false
+    @State private var pendingNativeSong: ENSPIRECatalog.Song?
     @State private var search = ""
     @State private var status: ENSPIRECatalog.Playback?
     @State private var busy = false
@@ -71,10 +76,22 @@ struct ENSPIRELibraryView: View {
             VStack(spacing: 0) {
                 List {
                     connectionSection
-                    if client != nil { transportSection }
-                    inputSection
-                    comparisonSection
+                    if client != nil {
+                        if onSelectSong == nil { transportSection }
+                        else {
+                            Section("Yamaha music library") {
+                                Button { search = ""; browse = true } label: {
+                                    Label("Browse built-in songs (\(songs.count))", systemImage: "music.note.list")
+                                }.disabled(songs.isEmpty || busy)
+                            }
+                        }
+                    }
+                    if onSelectSong == nil {
+                        inputSection
+                        comparisonSection
+                    }
                 }
+                if onSelectSong == nil {
                 VStack(spacing: 4) {
                     HStack {
                         Text("Live MIDI pitches").font(.caption.bold())
@@ -86,15 +103,22 @@ struct ENSPIRELibraryView: View {
                     KeyboardView(activeNotes: midi.activeNotes, followNotes: midi.activeNotes)
                         .frame(height: 82).allowsHitTesting(false)
                 }.padding(8)
+                }
             }
-            .navigationTitle("Disklavier live monitor")
+            .navigationTitle(onSelectSong == nil ? "Disklavier live monitor" : "Yamaha music library")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() }.disabled(busy || sample != nil) }
-            .sheet(isPresented: $browse) {
+            .sheet(isPresented: $browse, onDismiss: {
+                if let song = pendingNativeSong, let client, let onSelectSong {
+                    pendingNativeSong = nil
+                    onSelectSong(client, song)
+                }
+            }) {
                 NavigationStack {
                     List(filtered) { song in
                         Button {
                             selectedID = song.id
+                            if onSelectSong != nil { pendingNativeSong = song }
                             browse = false
                         } label: {
                             HStack {
@@ -118,7 +142,7 @@ struct ENSPIRELibraryView: View {
     private var connectionSection: some View {
         Section("Local ENSPIRE connection") {
             TextField("Piano IP address (e.g. 10.0.0.60)", text: $address)
-                .keyboardType(.decimalPad).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .disabled(busy || sample != nil)
                 .onChange(of: address) { _, _ in
                     client = nil; device = nil; songs = []; selectedID = nil; status = nil
@@ -295,6 +319,7 @@ struct ENSPIRELibraryView: View {
                 do { songs = try await candidate.songs() }
                 catch { message = "Piano identified; catalogue unavailable: " + error.localizedDescription }
                 status = try? await candidate.playback()
+                if onSelectSong != nil && !songs.isEmpty { search = ""; browse = true }
             } catch {
                 message = error.localizedDescription + " Check the IP and iPad Settings → Privacy & Security → Local Network."
             }
