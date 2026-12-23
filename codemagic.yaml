@@ -219,6 +219,7 @@ workflows:
                               let c = raw.load(as: MIDIChannelMessage.self)
                               if c.status & 0xF0 == 0xB0, c.status & 0x0F != 9, c.data1 == 64, let time = seconds(beat) {
                                   pedals.append(.init(time: time, value: min(c.data2, 127), channel: c.status & 0x0F))
+                                  lastBeat = max(lastBeat, beat)
                               }
                           }
                           MusicEventIteratorNextEvent(iterator)
@@ -253,12 +254,15 @@ workflows:
                   return ImportedMIDI(notes: notes, pedals: pedals, meters: ScoreTiming.meters(in: data), anchors: anchors, lastBeat: lastBeat)
               }
               func seconds(at beat: Double) -> Double {
-                  interpolate(beat, input: { $0.beat }, output: { $0.seconds })
+                  Self.seconds(at: beat, anchors: anchors)
+              }
+              static func seconds(at beat: Double, anchors: [Anchor]) -> Double {
+                  interpolate(beat, anchors: anchors, input: { $0.beat }, output: { $0.seconds })
               }
               func beat(at seconds: Double) -> Double {
-                  interpolate(seconds, input: { $0.seconds }, output: { $0.beat })
+                  Self.interpolate(seconds, anchors: anchors, input: { $0.seconds }, output: { $0.beat })
               }
-              private func interpolate(_ value: Double, input: (Anchor) -> Double, output: (Anchor) -> Double) -> Double {
+              private static func interpolate(_ value: Double, anchors: [Anchor], input: (Anchor) -> Double, output: (Anchor) -> Double) -> Double {
                   guard let first = anchors.first, let last = anchors.last else { return 0 }
                   if value <= input(first) { return output(first) }
                   if value >= input(last) { return output(last) }
@@ -286,6 +290,44 @@ workflows:
                   if let result = assignment(Dictionary(grouping: notes, by: { $0.track }), key: { $0.track }) { return result }
                   if let result = assignment(Dictionary(grouping: notes, by: { UInt32($0.span.channel) }), key: { UInt32($0.span.channel) }) { return result }
                   return notes.map { $0.span.pitch < 60 ? 0 : 1 }
+              }
+          }
+
+          // Acoustic volume scales note attacks, not MIDI controller values.
+          // 100% preserves the original attack, and zero suppresses it entirely.
+          enum SongPlaybackPresentation {
+              static func gain(_ value: Double) -> Double {
+                  value.isFinite ? min(1, max(0, value)) : 1
+              }
+              static func attack(_ original: UInt8, volume: Double) -> UInt8? {
+                  let scale = gain(volume)
+                  guard original > 0, scale > 0 else { return nil }
+                  return UInt8(min(127, max(1, Int((Double(original) * scale).rounded()))))
+              }
+              struct Clock {
+                  let elapsed: Double
+                  let total: Double
+                  var remaining: Double { max(0, total - elapsed) }
+                  var progress: Double { total > 0 ? min(1, max(0, elapsed / total)) : 0 }
+                  // Round total up, position down, and make the display reach zero at the end.
+                  private var totalSeconds: Int { Int(min(86_400_000, max(0, total.rounded(.up)))) }
+                  private var elapsedSeconds: Int {
+                      remaining <= 0.000001 ? totalSeconds : Int(min(Double(totalSeconds), max(0, elapsed.rounded(.down))))
+                  }
+                  var elapsedLabel: String { Self.format(elapsedSeconds) }
+                  var totalLabel: String { Self.format(totalSeconds) }
+                  var remainingLabel: String { Self.format(max(0, totalSeconds - elapsedSeconds)) }
+                  private static func format(_ seconds: Int) -> String {
+                      if seconds >= 3600 { return String(format: "%d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60) }
+                      return String(format: "%d:%02d", seconds / 60, seconds % 60)
+                  }
+              }
+              static func clock(anchors: [ImportedMIDI.Anchor], beat: Double, tempo: Double) -> Clock {
+                  let speed = tempo.isFinite ? min(2, max(0.25, tempo)) : 1
+                  let duration = (anchors.last?.seconds ?? 0) / speed
+                  guard duration.isFinite, duration > 0 else { return Clock(elapsed: 0, total: 0) }
+                  let position = ImportedMIDI.seconds(at: beat.isFinite ? beat : 0, anchors: anchors) / speed
+                  return Clock(elapsed: min(duration, max(0, position)), total: duration)
               }
           }
           SWIFT
@@ -899,6 +941,19 @@ workflows:
               }
 
               @Published var songTempo = 1.0
+              @Published private(set) var pianoPlaybackVolume = SongPlaybackPresentation.gain(
+                  UserDefaults.standard.object(forKey: "PianoMentor.pianoPlaybackVolume") as? Double ?? 1)
+              func setPianoPlaybackVolume(_ value: Double) {
+                  pianoPlaybackVolume = SongPlaybackPresentation.gain(value)
+                  UserDefaults.standard.set(pianoPlaybackVolume, forKey: "PianoMentor.pianoPlaybackVolume")
+              }
+              private var scoreTimeAnchors: [ImportedMIDI.Anchor] = []
+              var songClock: SongPlaybackPresentation.Clock {
+                  // When first prepared, the visual cursor may show the first note after a rest.
+                  // The transport still starts at zero until playback, guide, or explicit seeking.
+                  let beat = !isPlaying && !isGuiding && selectedSeekBeat == nil ? 0 : scorePlayheadBeat
+                  return SongPlaybackPresentation.clock(anchors: scoreTimeAnchors, beat: beat, tempo: songTempo)
+              }
               @Published var songMetronome = false
               @Published var songCountIn = false
               @Published private(set) var countInRemaining = 0
@@ -1132,6 +1187,7 @@ workflows:
                   outputTrace.removeAll()
                   outputLastPublish = 0
                   outputAttempts = 0; outputFailures = 0; outputAttacks = 0; outputReleases = 0; outputPedalMessages = 0
+                  scoreTimeAnchors = []
                   scoreOriginalSustainEvents = nil
                   scoreGroups = []
                   scoreDurations = []
@@ -1160,6 +1216,7 @@ workflows:
                   let requestedBeat = ScorePractice.startingBeat(requested: fromBeat, loop: loop)
                   let loopEndTime = loop.map { song.seconds(at: $0.end) }
                   var noteSpans: [MechanicalPlanner.Note] = []
+                  scoreTimeAnchors = song.anchors
                   scoreOriginalSustainEvents = song.pedals.count
                   var pedalEvents = song.pedals
                   let inferredHands = song.handAssignments()
@@ -1364,6 +1421,7 @@ workflows:
                   let displayDelay = local ? 0 : max(0, self.visualDelay)
                   var counts: [UInt16: Int] = [:]
                   var pedalValues: [UInt8: UInt8] = [:]
+                  var mutedAttacks = 0
                   isPlaying = true
                   let practiceMeters = song.meters.map { ScorePractice.PracticeMeter(beat: $0.beat, numerator: $0.numerator, denominator: $0.denominator) }
                   let useMetronome = self.songMetronome
@@ -1475,7 +1533,13 @@ workflows:
                                   // A physical key cannot sustain two independent attacks. Retrigger
                                   // overlapping same-channel pitches rather than silently dropping attacks.
                                   if counts[key, default: 0] > 1 { self.send(status: 0x80 | channel, note: note, velocity: 0, to: dest) }
-                                  self.send(status: statusByte, note: note, velocity: velocity, to: dest)
+                                  // Apply live gain at dispatch, after acoustic recovery and the attack floor.
+                                  // Releases and sustain are unchanged. Diagnostic fixed velocity remains fixed.
+                                  if let attack = SongPlaybackPresentation.attack(velocity, volume: velocityTest ? 1 : self.pianoPlaybackVolume) {
+                                      self.send(status: statusByte, note: note, velocity: attack, to: dest)
+                                  } else {
+                                      mutedAttacks += 1
+                                  }
                               }
                           } else if let count = counts[key] {
                               if flatten { realReleases[note] = ProcessInfo.processInfo.systemUptime }
@@ -1522,7 +1586,8 @@ workflows:
                       }
                       if !local && (finished || i % 32 == 0) {
                           self.songDiagnostics = self.songDiagnostics.components(separatedBy: " · dispatched ").first ?? self.songDiagnostics
-                          self.songDiagnostics += " · dispatched \(i)/\(timeline.count) events; accepted \(self.outputAttacks)/\(expectedAttacks) attacks"
+                          self.songDiagnostics += " · dispatched \(i)/\(timeline.count) events; accepted \(self.outputAttacks)/\(expectedAttacks) planned attacks"
+                          if mutedAttacks > 0 { self.songDiagnostics += " · \(mutedAttacks) muted by piano volume" }
                       }
                       if finished { return }
                       let rate = ScoreTiming.rate(tempo: self.songTempo, reference: speed)
@@ -2824,6 +2889,11 @@ workflows:
                               .disabled(!midi.canChangeSongSettings)
                           Text(midi.localAudio ? "Playback: internal piano" : (midi.mechanicalChannelMode ? "Playback: acoustic piano" : "Playback: standard MIDI"))
                               .font(.caption).foregroundStyle(.secondary)
+                          songVolumeControl
+                          if !midi.localAudio {
+                              Text("Scales note attack strength during MIDI song playback; pedal data stays unchanged.")
+                                  .font(.caption).foregroundStyle(.secondary)
+                          }
                           Toggle("Acoustic piano routing (MIDI channel 1)", isOn: Binding(get: { midi.mechanicalChannelMode }, set: { midi.selectAcousticProfile($0) }))
                               .disabled(midi.isPlaying || midi.localAudio)
                           Toggle("Mechanical key recovery", isOn: $midi.mechanicalMinimumHold)
@@ -3025,6 +3095,42 @@ workflows:
                       } message: { Text("Group songs without moving or deleting the original MIDI files.") }
                   }
               }
+              private var songVolumeControl: some View {
+                  let internalAudio = midi.localAudio
+                  let level = internalAudio ? Double(midi.volume) : midi.pianoPlaybackVolume
+                  return VStack(alignment: .leading, spacing: 2) {
+                      HStack(spacing: 4) {
+                          Image(systemName: level == 0 ? "speaker.slash" : "speaker.wave.2")
+                          Text(internalAudio ? "Audio volume" : "Piano volume")
+                              .lineLimit(1).minimumScaleFactor(0.8)
+                          Spacer(minLength: 2)
+                          Text("\(Int((level * 100).rounded()))%").monospacedDigit()
+                      }.font(.caption)
+                      Slider(value: Binding(get: { midi.localAudio ? Double(midi.volume) : midi.pianoPlaybackVolume },
+                          set: { value in
+                              if midi.localAudio { midi.setVolume(Float(value)) }
+                              else { midi.setPianoPlaybackVolume(value) }
+                          }), in: 0...1, step: 0.05)
+                          .accessibilityLabel(internalAudio ? "Internal audio volume" : "Acoustic piano playback volume")
+                          .accessibilityValue("\(Int((level * 100).rounded())) percent")
+                          .disabled(!internalAudio && (midi.mechanicalDurationTest || midi.mechanicalVelocityTest))
+                  }
+              }
+              private var songTimeProgress: some View {
+                  let clock = midi.songClock
+                  return VStack(alignment: .leading, spacing: 3) {
+                      HStack(spacing: 4) {
+                          Text(clock.elapsedLabel + " / " + clock.totalLabel)
+                          Spacer(minLength: 2)
+                          Text("−" + clock.remainingLabel)
+                      }.font(.caption).monospacedDigit()
+                          .foregroundStyle(.secondary)
+                      ProgressView(value: clock.progress)
+                          .accessibilityLabel("Piece progress at current tempo")
+                          .accessibilityValue("\(clock.elapsedLabel) of \(clock.totalLabel); \(clock.remainingLabel) remaining")
+                  }
+                  .accessibilityElement(children: .combine)
+              }
               private func songTransport(compact: Bool) -> some View {
                   HStack(spacing: compact ? 6 : 12) {
                       Button { if let selectedSong { midi.resumeSong(selectedSong) } } label: {
@@ -3184,6 +3290,19 @@ workflows:
                                   }
                               }
                               songTransport(compact: compact)
+                              if !midi.scoreGroups.isEmpty {
+                                  if geo.size.width >= 430 {
+                                      HStack(alignment: .center, spacing: 20) {
+                                          songTimeProgress.frame(maxWidth: .infinity)
+                                          songVolumeControl.frame(maxWidth: 230)
+                                      }
+                                  } else {
+                                      VStack(spacing: 3) {
+                                          songTimeProgress
+                                          songVolumeControl
+                                      }
+                                  }
+                              }
                               if midi.countInRemaining > 0 {
                                   Label("Ready · \(midi.countInRemaining)", systemImage: "metronome")
                                       .font(.headline).foregroundStyle(.orange).accessibilityLabel("Count-in \(midi.countInRemaining)")
@@ -3608,9 +3727,10 @@ workflows:
                               .disabled(!midi.canChangeSongSettings)
                               Text("Additional sounds require an available compatible sound bank.").font(.caption)
                           }
-                          HStack {
-                              Text("Local volume")
-                              Slider(value: Binding(get: { Double(midi.volume) }, set: { midi.setVolume(Float($0)) }), in: 0...1)
+                          songVolumeControl
+                          if !midi.localAudio {
+                              Text("Piano volume scales new MIDI song attacks. 100% preserves the selected dynamics; very soft attacks may not sound on an acoustic piano. It does not change Yamaha's internal song or speaker volume.")
+                                  .font(.caption).foregroundStyle(.secondary)
                           }
                           if midi.isPlaying {
                               Text(midi.canChangeSongSettings ? "Sound or output changes resume at the same score position after a short transition." : "Pause this exercise to change the instrument or audio output.")
@@ -4999,6 +5119,24 @@ workflows:
                   near(right.span.start, 0); near(right.span.end, 0.25)
                   near(song.seconds(at: 1.5), 1.0); near(song.beat(at: 1.0), 1.5)
                   near(song.seconds(at: 5), 4.5)
+                  let clock = SongPlaybackPresentation.clock(anchors: song.anchors, beat: 1.5, tempo: 1)
+                  near(clock.elapsed, 1); near(clock.total, 4.5); near(clock.remaining, 3.5)
+                  near(clock.progress, 1.0 / 4.5)
+                  let slow = SongPlaybackPresentation.clock(anchors: song.anchors, beat: 1.5, tempo: 0.5)
+                  near(slow.elapsed, 2); near(slow.total, 9); near(slow.remaining, 7)
+                  let fast = SongPlaybackPresentation.clock(anchors: song.anchors, beat: 1.5, tempo: 2)
+                  near(fast.elapsed, 0.5); near(fast.total, 2.25)
+                  let end = SongPlaybackPresentation.clock(anchors: song.anchors, beat: song.lastBeat, tempo: 1)
+                  precondition(end.progress == 1 && end.remainingLabel == "0:00" && end.elapsedLabel == end.totalLabel)
+                  let start = SongPlaybackPresentation.clock(anchors: song.anchors, beat: -1, tempo: 1)
+                  precondition(start.progress == 0 && start.elapsedLabel == "0:00")
+                  precondition(SongPlaybackPresentation.attack(100, volume: 1) == 100)
+                  precondition(SongPlaybackPresentation.attack(100, volume: 0.5) == 50)
+                  precondition(SongPlaybackPresentation.attack(60, volume: 0.5) == 30)
+                  precondition(SongPlaybackPresentation.attack(1, volume: 0.05) == 1)
+                  precondition(SongPlaybackPresentation.attack(100, volume: 0) == nil)
+                  precondition(SongPlaybackPresentation.attack(0, volume: 1) == nil)
+                  precondition(SongPlaybackPresentation.attack(127, volume: 2) == 127)
                   precondition(ScoreTiming.measureStarts(meters: song.meters, through: song.lastBeat) == [0,4])
                   let hands = song.handAssignments()
                   let crossed = song.notes.firstIndex { $0.span.pitch == 52 }!
