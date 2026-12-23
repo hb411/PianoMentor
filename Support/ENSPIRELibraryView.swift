@@ -19,9 +19,10 @@ struct ENSPIRELibraryView: View {
     @State private var message = ""
     @State private var statusError = ""
     @State private var route = "USB"
-    @State private var local = "On"
-    @State private var keyboardOut = "On"
-    @State private var ensembleOut = "Off"
+    @State private var outputPort = "Unknown"
+    @State private var local = "Unknown"
+    @State private var outputMode = "Unknown"
+    @State private var nativeKind = "Built-in solo piano"
     @State private var sample: Sample?
     @State private var physical: Result?
     @State private var native: Result?
@@ -53,8 +54,9 @@ struct ENSPIRELibraryView: View {
     private var routing: String {
         let label = midi.selectedSource.flatMap { endpoint in
             midi.sourceIDs.firstIndex(of: endpoint).flatMap { midi.sources.indices.contains($0) ? midi.sources[$0] : nil }
-        } ?? "All MIDI sources"
-        return "\(route) · Local \(local) · Keyboard \(keyboardOut) · Ensemble \(ensembleOut) · \(label)"
+        } ?? (midi.sources.count == 1 ? midi.sources[0] : "All MIDI sources")
+        let localLabel = outputMode == "Ensemble Out" ? "n/a" : local
+        return "\(route) · Port \(outputPort) · \(outputMode) · Local \(localLabel) · \(label)"
     }
     private var report: String {
         var lines = ["PianoMentor ENSPIRE MIDI diagnostic"]
@@ -180,9 +182,19 @@ struct ENSPIRELibraryView: View {
                 Picker("Physical cable", selection: $route) {
                     Text("USB").tag("USB"); Text("5-pin MIDI OUT").tag("DIN")
                 }
-                Picker("Local", selection: $local) { Text("On").tag("On"); Text("Off").tag("Off") }
-                Picker("Keyboard Out", selection: $keyboardOut) { Text("On").tag("On"); Text("Off").tag("Off") }
-                Picker("Ensemble Out", selection: $ensembleOut) { Text("On").tag("On"); Text("Off").tag("Off") }
+                Picker("MIDI OUT Port", selection: $outputPort) {
+                    Text("Not checked").tag("Unknown"); Text("MIDI+USB").tag("MIDI+USB"); Text("USB").tag("USB"); Text("MIDI").tag("MIDI")
+                }
+                Picker("MIDI OUT", selection: $outputMode) {
+                    Text("Not checked").tag("Unknown")
+                    Text("Keyboard Out").tag("Keyboard Out")
+                    Text("Ensemble Out").tag("Ensemble Out")
+                }
+                if outputMode != "Ensemble Out" {
+                    Picker("Local", selection: $local) {
+                        Text("Not checked").tag("Unknown"); Text("On").tag("On"); Text("Off").tag("Off")
+                    }
+                }
                 Text("These labels do not change the piano. Set the actual values in Yamaha MIDI I/O. Restore Local ON after a Local OFF test.")
                     .font(.caption).foregroundStyle(.secondary)
             }.disabled(sample != nil)
@@ -198,10 +210,16 @@ struct ENSPIRELibraryView: View {
                     Text(difference.summary).font(.caption.monospacedDigit())
                 }
                 Button("Finish test") { finishSample() }
-                Button("Cancel test", role: .cancel) { self.sample = nil }
+                Button("Cancel test") { self.sample = nil }
             } else {
                 Button("1. Start physical-key test") { startSample(native: false) }
                     .disabled(!idle || busy || !hasUnambiguousSource)
+                Picker("Native test source", selection: $nativeKind) {
+                    Text("Built-in solo piano").tag("Built-in solo piano")
+                    Text("My recording").tag("My recording")
+                    Text("Downloaded or USB song").tag("Downloaded or USB song")
+                    Text("Other ENSPIRE playback").tag("Other ENSPIRE playback")
+                }
                 Button("2. Start native playback test") { startSample(native: true) }
                     .disabled(!idle || busy || !hasUnambiguousSource)
                 Text("Stop playback for test 1. For test 2, start a solo piano song first, then sample. For an ensemble song, incoming notes may be accompaniment rather than acoustic key movement.")
@@ -254,7 +272,7 @@ struct ENSPIRELibraryView: View {
                 (end.positionSeconds ?? 0) > (start.positionSeconds ?? 0)
             }
         } ?? false
-        let transport = sample.native ? (advanced ? "Playback position advanced over Wi-Fi" : "Playback not network-confirmed; verify by observation") : "Manual-key reference"
+        let transport = sample.native ? nativeKind + " · " + (advanced ? "Playback position advanced over Wi-Fi" : "Playback not network-confirmed; verify by observation") : "Manual-key reference"
         let result = Result(evidence: difference, seconds: seconds, routing: sample.routing, transport: transport)
         if sample.native { native = result } else { physical = result }
     }
