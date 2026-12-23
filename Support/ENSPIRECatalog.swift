@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -9,6 +12,7 @@ struct ENSPIRECatalog {
     enum Failure: LocalizedError {
         case invalidAddress, invalidResponse, unidentifiedDevice, refused, noSongs, invalidVolume
         case unexpectedHTTPStatus(Int)
+        case discoveryUnavailable, pianoNotFound, multiplePianos
         var errorDescription: String? {
             switch self {
             case .invalidAddress: return "Enter the piano's private IPv4 address, for example 192.168.1.25."
@@ -18,6 +22,9 @@ struct ENSPIRECatalog {
             case .refused: return "The piano declined the request. Check the controller and connection."
             case .noSongs: return "The piano reported no built-in songs."
             case .invalidVolume: return "Piano volume must be between 0 and 100."
+            case .discoveryUnavailable: return "Connect this iPad to the piano’s Wi-Fi network or enter its address manually."
+            case .pianoNotFound: return "No matching Disklavier was found. Check Local Network permission, Wi-Fi and piano power, or enter its address manually."
+            case .multiplePianos: return "More than one Disklavier was found. Enter the address of the piano you want to use."
             }
         }
     }
@@ -27,7 +34,7 @@ struct ENSPIRECatalog {
         let title: String
     }
 
-    struct Device: Equatable {
+    struct Device: Equatable, Sendable {
         let id: String
         let model: String
         let firmware: String
@@ -62,6 +69,7 @@ struct ENSPIRECatalog {
     // Only the explicit, known operations below may reach the local device.
     enum Command: String {
         case identity = "static_info"
+        case midiSettings = "settings.json"
         case catalogue = "get_song_list"
         case status = "current_info"
         case play = "play_single_song"
@@ -76,7 +84,7 @@ struct ENSPIRECatalog {
         var url = URLComponents()
         url.scheme = "http"
         url.host = address
-        url.path = rootIdentity && command == .identity ? "/" : "/api/1.0/" + command.rawValue
+        url.path = command == .midiSettings ? "/ctrl/settings.json" : (rootIdentity && command == .identity ? "/" : "/api/1.0/" + command.rawValue)
         if command == .catalogue || command == .play {
             var query = [URLQueryItem(name: "group", value: "built_in_songs")]
             if let songID { query.append(URLQueryItem(name: "id", value: String(songID))) }
@@ -89,14 +97,14 @@ struct ENSPIRECatalog {
         return endpoint
     }
 
-    private func request(_ command: Command, songID: Int? = nil, volume: Int? = nil, rootIdentity: Bool = false) async throws -> Data {
+    private func request(_ command: Command, songID: Int? = nil, volume: Int? = nil, rootIdentity: Bool = false, timeout: TimeInterval = 10) async throws -> Data {
         let endpoint = try self.endpoint(command, songID: songID, volume: volume, rootIdentity: rootIdentity)
         var request = URLRequest(url: endpoint)
-        request.timeoutInterval = 10
+        request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 15
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout + 0.5
         config.httpShouldSetCookies = false
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
@@ -182,17 +190,140 @@ struct ENSPIRECatalog {
         guard string(try object(data)["status"]) == "ok" else { throw Failure.refused }
     }
 
-    func identify() async throws -> Device {
-        do { return try Self.decodeDevice(await request(.identity)) }
+    func identify(timeout: TimeInterval = 10) async throws -> Device {
+        do { return try Self.decodeDevice(await request(.identity, timeout: timeout)) }
         catch let failure as Failure {
             switch failure {
             case .unexpectedHTTPStatus(_), .invalidResponse, .unidentifiedDevice:
                 // The owner's ENSPIRE 5.25.01 also serves device identity at its HTTP root.
                 // Keep the address validation and no-redirect restrictions.
-                return try Self.decodeDevice(await request(.identity, rootIdentity: true))
+                return try Self.decodeDevice(await request(.identity, rootIdentity: true, timeout: timeout))
             default: throw failure
             }
         }
+    }
+
+    // Identity-only discovery. iOS requires a special entitlement for SSDP multicast;
+    // a bounded unicast search on the iPad's directly connected local IPv4 subnet
+    // needs only the already-declared Local Network permission.
+    struct Located: Sendable {
+        let address: String
+        let device: Device
+    }
+    static func ipv4Number(_ value: String) -> UInt32? {
+        let pieces = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard pieces.count == 4 else { return nil }
+        let numbers = pieces.compactMap { UInt8($0) }
+        guard numbers.count == 4 else { return nil }
+        return numbers.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+    }
+    static func ipv4String(_ value: UInt32) -> String {
+        [24, 16, 8, 0].map { String((value >> $0) & 255) }.joined(separator: ".")
+    }
+    static func discoveryAddresses(local: UInt32, mask: UInt32, preferred: String?) -> [String] {
+        // Limit broad networks to the directly attached /24 containing this iPad.
+        // On /25–/30 respect the actual network/broadcast boundaries.
+        guard (try? ENSPIRECatalog(address: ipv4String(local))) != nil else { return [] }
+        let effective = mask | 0xFFFFFF00
+        let network = local & effective, broadcast = network | ~effective
+        guard broadcast > network + 1 else { return [] }
+        let preferredNumber = preferred.flatMap(ipv4Number)
+        let candidates = (network + 1..<broadcast).filter { $0 != local }
+        return candidates.sorted { a, b in
+            if a == preferredNumber { return b != preferredNumber }
+            if b == preferredNumber { return false }
+            if let p = preferredNumber, p > network, p < broadcast {
+                let da = abs(Int64(a) - Int64(p)), db = abs(Int64(b) - Int64(p))
+                if da != db { return da < db }
+            }
+            return a < b
+        }.map(ipv4String)
+    }
+    private static func localAddresses(preferred: String?) -> [String] {
+        #if canImport(Darwin)
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let head else { return [] }
+        defer { freeifaddrs(head) }
+        var result: [String] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = head
+        while let item = cursor {
+            let interface = item.pointee
+            cursor = interface.ifa_next
+            guard let addr = interface.ifa_addr, let netmask = interface.ifa_netmask,
+                  Int32(addr.pointee.sa_family) == AF_INET,
+                  (interface.ifa_flags & UInt32(IFF_UP)) != 0,
+                  (interface.ifa_flags & UInt32(IFF_LOOPBACK)) == 0,
+                  String(cString: interface.ifa_name).hasPrefix("en") else { continue }
+            let local = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+            let mask = netmask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+            for address in discoveryAddresses(local: local, mask: mask, preferred: preferred) where !result.contains(address) {
+                result.append(address)
+            }
+        }
+        // iPad normally has one Wi-Fi interface. Avoid unbounded discovery.
+        return Array(result.prefix(254))
+        #else
+        return []
+        #endif
+    }
+    static func discover(preferred: String?, expectedID: String?) async throws -> Located {
+        let candidates = localAddresses(preferred: preferred)
+        guard !candidates.isEmpty else { throw Failure.discoveryUnavailable }
+        var found: [Located] = []
+        for offset in stride(from: 0, to: candidates.count, by: 16) {
+            try Task.checkCancellation()
+            let batch = Array(candidates[offset..<min(offset + 16, candidates.count)])
+            let replies = await withTaskGroup(of: Located?.self, returning: [Located].self) { group in
+                for address in batch {
+                    group.addTask {
+                        guard !Task.isCancelled, let candidate = try? ENSPIRECatalog(address: address),
+                              let device = try? await candidate.identify(timeout: 1.2) else { return nil }
+                        return Located(address: address, device: device)
+                    }
+                }
+                var matches: [Located] = []
+                for await reply in group {
+                    if let reply {
+                        matches.append(reply)
+                        if let expectedID, reply.device.id == expectedID { group.cancelAll(); break }
+                    }
+                }
+                return matches
+            }
+            if let expectedID, let match = replies.first(where: { $0.device.id == expectedID }) { return match }
+            if expectedID == nil { found.append(contentsOf: replies) }
+        }
+        try Task.checkCancellation()
+        if found.count == 1, let match = found.first { return match }
+        if found.count > 1 { throw Failure.multiplePianos }
+        throw Failure.pianoNotFound
+    }
+
+    // Read only MIDI routing fields from the controller state; never expose or
+    // persist the entire settings document, which may contain private information.
+    static func decodeMIDIRouting(_ data: Data) throws -> String {
+        let root = try object(data)
+        let allowed: [(String, String)] = [("midi_out_port", "Port"), ("midi_out_type", "Mode"), ("kbd_out_ch", "Channel")]
+        func value(_ key: String, in dictionary: [String: Any], depth: Int) -> String? {
+            guard depth < 5 else { return nil }
+            if let raw = dictionary[key] {
+                let text = (raw as? String ?? (raw as? NSNumber)?.stringValue ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty, text.count <= 24, text.unicodeScalars.allSatisfy({
+                    CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " +_-")).contains($0)
+                }) { return text }
+            }
+            for child in dictionary.values {
+                if let nested = child as? [String: Any], let result = value(key, in: nested, depth: depth + 1) { return result }
+            }
+            return nil
+        }
+        let fields = allowed.compactMap { key, label in value(key, in: root, depth: 0).map { label + ": " + $0 } }
+        guard !fields.isEmpty else { throw Failure.invalidResponse }
+        return fields.joined(separator: " · ")
+    }
+    func midiRouting() async throws -> String {
+        try Self.decodeMIDIRouting(await request(.midiSettings, timeout: 3))
     }
     func songs() async throws -> [Song] { try Self.decodeCatalogue(await request(.catalogue)) }
     func playback() async throws -> Playback { try Self.decodePlayback(await request(.status)) }
