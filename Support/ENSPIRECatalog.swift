@@ -41,7 +41,7 @@ struct ENSPIRECatalog {
     let address: String
 
     init(address raw: String) throws {
-        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
         let components = value.split(separator: ".", omittingEmptySubsequences: false)
         guard components.count == 4,
               components.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }),
