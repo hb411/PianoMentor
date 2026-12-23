@@ -49,9 +49,9 @@ struct QuickTourView: View {
             "Only MIDI events actually received from your instrument can be recorded."
         ], destination: .library, action: "Open Music Library"),
         Chapter(title: "Disklavier built-in songs", symbol: "pianokeys", steps: [
-            "The Disklavier live monitor is an experimental connection to the ENSPIRE song catalogue and incoming MIDI.",
-            "Open Music Library and choose Disklavier live monitor. Enter your piano's network address, connect, and follow the input tests.",
-            "The piano may play a built-in piece without transmitting its notes. The score can only show actual notes received by MIDI. If none arrive, return to imported MIDI for full playback and practice."
+            "In Music Library, choose Browse Yamaha built-in songs. Enter your piano's local network address, connect, and select a title. The song opens in the main player.",
+            "Tap Play from start to hear the Yamaha performance. The staff and keys show actual incoming MIDI notes; the player also shows the piano's reported time.",
+            "If the piano sends no note attacks, open the Disklavier live monitor to compare the physical keys and native playback. A full scrolling score requires an accessible MIDI file. Return to your imported MIDI library for full practice features."
         ], destination: .library, action: "Open Music Library")
     ]
 
