@@ -14,7 +14,7 @@ struct ENSPIREPlayerView: View {
     @EnvironmentObject private var midi: MIDIManager
     let selection: ENSPIRENativeSelection
     let onClose: () -> Void
-    let onBrowse: () -> Void
+    let onSelectSong: (ENSPIRECatalog, ENSPIRECatalog.Song) -> Void
 
     @State private var status: ENSPIRECatalog.Playback?
     @State private var error = ""
@@ -34,7 +34,13 @@ struct ENSPIREPlayerView: View {
     @State private var showLinkExplanation = false
     @State private var linkedScore: LinkedScore?
     @State private var linkError = ""
-    @State private var historyID = UUID()
+    @State private var historyStart = ProcessInfo.processInfo.systemUptime
+    @State private var showYamahaBrowser = false
+    @State private var pendingSong: ENSPIRECatalog.Song?
+    @State private var catalogue: [ENSPIRECatalog.Song] = []
+    @State private var catalogueSearch = ""
+    @State private var catalogueLoading = false
+    @State private var catalogueError = ""
     @State private var routingSummary = ""
     @State private var checkingRouting = false
     @State private var autoSelectedSource: MIDIEndpointRef?
@@ -121,7 +127,30 @@ struct ENSPIREPlayerView: View {
     private var unambiguous: Bool {
         midi.sourceIDs.count == 1 || (midi.selectedSource.map { midi.sourceIDs.contains($0) } ?? false)
     }
-    private var pitches: Set<Int> { unambiguous ? midi.activeNotes : [] }
+    private var visualSources: Set<UInt32> {
+        if let source = midi.selectedSource, midi.sourceIDs.contains(source) { return [source] }
+        return midi.sourceIDs.count == 1 ? Set(midi.sourceIDs) : []
+    }
+    private var receivedAttacks: [ENSPIREVisualAttack] {
+        midi.enspireVisualHistory.attacks(sources: visualSources, since: historyStart)
+    }
+    private func livePitches(_ now: Double, attacks: [ENSPIREVisualAttack]) -> Set<Int> {
+        guard unambiguous else { return [] }
+        return ENSPIREVisualHistory.visiblePitches(held: midi.activeNotes, attacks: attacks, now: now)
+    }
+    private var filteredCatalogue: [ENSPIRECatalog.Song] {
+        catalogueSearch.isEmpty ? catalogue : catalogue.filter { $0.title.localizedCaseInsensitiveContains(catalogueSearch) }
+    }
+    private var lastAttack: ENSPIREVisualAttack? { receivedAttacks.max { $0.receivedAt < $1.receivedAt } }
+    private func pitchName(_ pitch: Int) -> String {
+        let names = ["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"]
+        return names[pitch % 12] + String(pitch / 12 - 1)
+    }
+    private var artistCaption: String {
+        selectedIsLoaded && !(status?.artist.isEmpty ?? true)
+            ? "Yamaha Disklavier · " + (status?.artist ?? "")
+            : "Yamaha Disklavier · Live MIDI"
+    }
     private var evidence: ENSPIREInputEvidence {
         midi.enspireInputEvidence().since(baseline) ?? .init()
     }
@@ -136,14 +165,21 @@ struct ENSPIREPlayerView: View {
 
     var body: some View {
         GeometryReader { geo in
-            VStack(spacing: 8) {
-                Text(displayedTitle).font(.title2.weight(.semibold))
-                    .lineLimit(2).minimumScaleFactor(0.65)
-                    .accessibilityAddTraits(.isHeader)
-                Text(selectedIsLoaded && !(status?.artist.isEmpty ?? true)
-                     ? "Yamaha Disklavier · " + (status?.artist ?? "")
-                     : "Yamaha Disklavier · Live MIDI")
-                    .font(.caption).foregroundStyle(.secondary)
+            let compact = geo.size.height < 500
+            let keyboardHeight = max(55, min(compact ? 100 : 150, geo.size.height * (compact ? 0.18 : 0.22)))
+            VStack(spacing: compact ? 3 : 7) {
+                if compact {
+                    HStack(spacing: 6) {
+                        Text(displayedTitle).font(.headline).lineLimit(1)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(artistCaption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }.minimumScaleFactor(0.7)
+                } else {
+                    Text(displayedTitle).font(.title2.weight(.semibold))
+                        .lineLimit(2).minimumScaleFactor(0.65)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(artistCaption).font(.caption).foregroundStyle(.secondary)
+                }
                 ViewThatFits(in: .horizontal) {
                     HStack { transport; Spacer(minLength: 4); navigation }
                     VStack(spacing: 6) { transport; navigation }
@@ -177,35 +213,74 @@ struct ENSPIREPlayerView: View {
                                 beats: score.beats, hands: score.hands, measures: score.measures,
                                 guides: score.guides, playhead: beat, activeNotes: current, meter: score.meter,
                                 onScrubStart: {}, onScrub: { _ in }, onScrubEnd: {})
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .clipped().allowsHitTesting(false)
-                            ScoreZoomBar()
+                                .frame(maxWidth: .infinity, minHeight: 75, maxHeight: .infinity)
+                                .layoutPriority(1).clipped().allowsHitTesting(false)
+                            if !compact { ScoreZoomBar() }
                             KeyboardView(activeNotes: current, followNotes: current)
-                                .frame(height: max(66, min(160, geo.size.height * 0.23)))
+                                .frame(height: keyboardHeight)
                                 .allowsHitTesting(false)
                         }
                     }
                 } else {
-                    LivePitchStaff(notes: pitches, liveMode: false)
-                        .id(historyID)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .clipped().allowsHitTesting(false)
-                    KeyboardView(activeNotes: pitches, followNotes: pitches)
-                        .frame(height: max(66, min(160, geo.size.height * 0.23)))
-                        .allowsHitTesting(false)
+                    TimelineView(.periodic(from: .now, by: 0.06)) { _ in
+                        let attacks = receivedAttacks
+                        let pitches = livePitches(ProcessInfo.processInfo.systemUptime, attacks: attacks)
+                        VStack(spacing: compact ? 3 : 5) {
+                            LivePitchStaff(notes: pitches, liveMode: false, recordedAttacks: attacks)
+                                .frame(maxWidth: .infinity, minHeight: 85, maxHeight: .infinity)
+                                .layoutPriority(1).clipped().allowsHitTesting(false)
+                            KeyboardView(activeNotes: pitches, followNotes: pitches)
+                                .frame(height: keyboardHeight)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .layoutPriority(1)
                 }
                 KeyboardRangeBar()
-            }.padding(10).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }.padding(compact ? 6 : 10).frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .task(id: selection.id) {
             preferDisklavierInput()
-            baseline = midi.enspireInputEvidence()
+            resetEvidence()
             await poll()
         }
         .onChange(of: midi.selectedSource) { _, _ in resetEvidence() }
         .onChange(of: midi.sourceIDs) { _, _ in preferDisklavierInput(); resetEvidence() }
         .onDisappear {
             if let automatic = autoSelectedSource, midi.selectedSource == automatic { midi.selectSource(nil) }
+        }
+        .sheet(isPresented: $showYamahaBrowser, onDismiss: {
+            if let song = pendingSong {
+                pendingSong = nil
+                switchYamahaSong(song)
+            }
+        }) {
+            NavigationStack {
+                List {
+                    if catalogueLoading { ProgressView("Reading Yamaha songs…") }
+                    if !catalogueError.isEmpty {
+                        Text(catalogueError).font(.caption).foregroundStyle(.secondary)
+                        Button("Try again") { loadCatalogue() }
+                    }
+                    ForEach(filteredCatalogue) { song in
+                        Button {
+                            pendingSong = song
+                            showYamahaBrowser = false
+                        } label: {
+                            HStack {
+                                Text(song.title).foregroundStyle(.primary)
+                                Spacer()
+                                if song.id == selection.song.id { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                }
+                .searchable(text: $catalogueSearch, prompt: "Search Yamaha songs")
+                .navigationTitle("Yamaha music library")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("Done") { showYamahaBrowser = false } }
+                .onAppear { if catalogue.isEmpty { loadCatalogue() } }
+            }
         }
         .fileImporter(isPresented: $showScoreImport, allowedContentTypes: [.midi]) { result in
             do {
@@ -295,9 +370,11 @@ struct ENSPIREPlayerView: View {
 
     private var navigation: some View {
         HStack(spacing: 6) {
-            Button("Browse Yamaha") { leave(browse: true) }
-                .disabled(!canTransport || !fresh || !inactive)
-            Button("My MIDI library") { leave(browse: false) }
+            Button("Browse Yamaha") {
+                catalogueSearch = ""; pendingSong = nil; showYamahaBrowser = true
+            }
+                .disabled(!canTransport || !fresh || state == "load" || state == "radio")
+            Button("My MIDI library") { leave() }
                 .disabled(!canTransport || state == "load")
         }.buttonStyle(.bordered).font(.caption).fixedSize(horizontal: true, vertical: false)
     }
@@ -314,29 +391,24 @@ struct ENSPIREPlayerView: View {
                 Spacer(minLength: 0)
                 Text("\(evidence.attacks) note on · \(evidence.sustain) CC64").font(.caption.monospacedDigit())
             }
-            if midi.sourceIDs.isEmpty {
-                Text("Connect the piano's MIDI output to this iPad to see live notes.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if !unambiguous {
-                Text("Select the Disklavier MIDI input above.").font(.caption).foregroundStyle(.secondary)
-            } else if state == "play" && evidence.attacks == 0,
-                      let since = playbackObservedAt, Date().timeIntervalSince(since) >= 10 {
-                Text("Piano is playing, but no MIDI notes have arrived. Yamaha must send the piano part to MIDI OUT.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button(checkingRouting ? "Checking routing…" : "Check Yamaha MIDI output") {
-                    checkingRouting = true
-                    Task { @MainActor in
-                        defer { checkingRouting = false }
-                        do { routingSummary = try await client.midiRouting() }
-                        catch { routingSummary = "Routing not available from this firmware. In Yamaha Settings → Connection → MIDI I/O, choose Keyboard Out and USB or MIDI+USB." }
-                    }
-                }.font(.caption).disabled(checkingRouting || reconnecting)
-                if !routingSummary.isEmpty {
-                    Text(routingSummary).font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                if midi.sourceIDs.isEmpty {
+                    Text("No MIDI input connected.")
+                } else if !unambiguous {
+                    Text("Select the Disklavier MIDI input.")
+                } else if let last = lastAttack {
+                    let age = Int(max(0, ProcessInfo.processInfo.systemUptime - last.receivedAt))
+                    Text("Last: " + pitchName(last.pitch) + " · ch " + String(last.channel) + (age < 2 ? " · now" : " · \(age)s ago"))
+                    if state == "play" && age >= 4 { Text("· No recent notes") }
+                } else {
+                    Text(state == "play" ? "Waiting for MIDI notes…" : "Live MIDI notes")
                 }
-            } else {
-                Text("Live staff shows actual incoming MIDI notes. It does not predict the next notes.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button(checkingRouting ? "Checking…" : "MIDI output") { checkRouting() }
+                    .disabled(checkingRouting || reconnecting)
+            }.font(.caption).foregroundStyle(.secondary)
+            if !routingSummary.isEmpty {
+                Text(routingSummary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
             HStack {
                 if let score = linkedScore {
@@ -367,8 +439,47 @@ struct ENSPIREPlayerView: View {
     }
     private func resetEvidence() {
         baseline = midi.enspireInputEvidence()
-        historyID = UUID()
+        historyStart = ProcessInfo.processInfo.systemUptime
+        routingSummary = ""
         playbackObservedAt = state == "play" ? Date() : nil
+    }
+    private func checkRouting() {
+        guard !checkingRouting, !reconnecting else { return }
+        checkingRouting = true
+        Task { @MainActor in
+            defer { checkingRouting = false }
+            do { routingSummary = try await client.midiRouting() }
+            catch { routingSummary = "Check Yamaha Settings → Connection → MIDI I/O: Keyboard Out and USB or MIDI+USB." }
+        }
+    }
+    private func loadCatalogue() {
+        guard !catalogueLoading else { return }
+        catalogueLoading = true; catalogueError = ""
+        Task { @MainActor in
+            defer { catalogueLoading = false }
+            do { catalogue = try await client.songs() }
+            catch { catalogueError = "Could not read Yamaha songs. " + error.localizedDescription }
+        }
+    }
+    private func switchYamahaSong(_ song: ENSPIRECatalog.Song) {
+        guard song.id != selection.song.id, canTransport, fresh,
+              state != "load", state != "radio", let status else { return }
+        if Self.stopped(status) {
+            onSelectSong(client, song)
+            return
+        }
+        busy = true; error = ""
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                try await client.stop()
+                try await Task.sleep(nanoseconds: 2_500_000_000)
+                let update = try await client.playback()
+                apply(update); statusError = ""
+                if Self.stopped(update) { onSelectSong(client, song) }
+                else { error = "Piano did not confirm stopping; choose the next song after stopping." }
+            } catch { self.error = "Unable to switch song: " + error.localizedDescription }
+        }
     }
     @MainActor private func apply(_ value: ENSPIRECatalog.Playback) {
         if value.state == "play" && (status?.state != "play" || status?.title != value.title) {
@@ -377,6 +488,7 @@ struct ENSPIREPlayerView: View {
         } else if value.state != "play" {
             playbackObservedAt = nil
         }
+        if Self.stopped(value), let previous = status, !Self.stopped(previous) { resetEvidence() }
         status = value
         statusTime = Date()
         if let volume = value.mainVolume, !draggingVolume { volumeDraft = Double(volume) }
@@ -446,13 +558,12 @@ struct ENSPIREPlayerView: View {
             }
         }
     }
-    private func leave(browse: Bool) {
+    private func leave() {
         guard canTransport else { return }
         if fresh && inactive {
-            if browse { onBrowse() } else { onClose() }
+            onClose()
             return
         }
-        guard !browse else { return }
         if !fresh || state == "radio" { confirmLeave = true; return }
         busy = true; error = ""
         Task { @MainActor in
