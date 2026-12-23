@@ -3091,7 +3091,7 @@ workflows:
                       }
                       Section("Playback settings") {
                           HStack {
-                              Text("Tempo")
+                              tempoResetButton
                               Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
                               Text("\(Int(midi.songTempo * 100))%").monospacedDigit()
                           }
@@ -3369,6 +3369,17 @@ workflows:
                   }
                   .accessibilityElement(children: .combine)
               }
+              private var tempoResetButton: some View {
+                  Button {
+                      midi.songTempo = 1.0
+                  } label: {
+                      Text("Tempo")
+                  }
+                  .buttonStyle(.borderless)
+                  .accessibilityLabel("Reset tempo to original 100 percent")
+                  .accessibilityHint("Returns to original speed without restarting playback")
+                  .disabled(midi.countInRemaining > 0)
+              }
               private func songTransport(compact: Bool) -> some View {
                   HStack(spacing: compact ? 6 : 12) {
                       Button { if let selectedSong { midi.resumeSong(selectedSong) } } label: {
@@ -3389,7 +3400,7 @@ workflows:
                       }.accessibilityLabel("Return to beginning")
                           .disabled(selectedSong == nil || midi.scoreGroups.isEmpty)
                       if midi.songAtEnd { Text("End").font(.caption).foregroundStyle(.secondary) }
-                      Text("Tempo")
+                      tempoResetButton
                       Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
                           .accessibilityLabel("Playback tempo")
                           .disabled(midi.countInRemaining > 0)
