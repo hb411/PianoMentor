@@ -11,7 +11,9 @@ struct ENSPIRELibraryView: View {
     }
     @EnvironmentObject private var midi: MIDIManager
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("enspireLocalAddress") private var address = ""
+    @AppStorage("enspireLocalAddress") private var savedAddress = ""
+    @AppStorage("enspireDeviceID") private var savedDeviceID = ""
+    @State private var address = ""
     @State private var client: ENSPIRECatalog?
     @State private var attemptedSavedConnection = false
     @State private var device: ENSPIRECatalog.Device?
@@ -139,9 +141,10 @@ struct ENSPIRELibraryView: View {
             }
             .task(id: client?.address) { await pollStatus() }
             .task {
-                if onSelectSong != nil && !attemptedSavedConnection {
+                if !attemptedSavedConnection {
                     attemptedSavedConnection = true
-                    if !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { connect() }
+                    address = savedAddress
+                    if onSelectSong != nil || !savedAddress.isEmpty { connect(automatic: true) }
                 }
             }
         }
@@ -153,16 +156,18 @@ struct ENSPIRELibraryView: View {
 
     private var connectionSection: some View {
         Section("Local ENSPIRE connection") {
-            TextField("Piano IP address (e.g. 10.0.0.60)", text: $address)
+            Button { connect(automatic: true) } label: {
+                Label(busy ? (connectionStage.isEmpty ? "Working…" : connectionStage) : "Find piano automatically", systemImage: "wifi")
+            }.disabled(busy || sample != nil || !idle)
+            TextField("Piano IP address (manual alternative)", text: Binding(get: { address }, set: { value in
+                address = value
+                client = nil; device = nil; songs = []; selectedID = nil; status = nil
+                message = ""; statusError = ""
+            }))
                 .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .disabled(busy || sample != nil)
-                .onChange(of: address) { _, _ in
-                    client = nil; device = nil; songs = []; selectedID = nil; status = nil
-                    message = ""; statusError = ""
-                }
-            Button { connect() } label: {
-                Label(busy ? (connectionStage.isEmpty ? "Working…" : connectionStage) : "Connect to piano", systemImage: "wifi")
-            }.disabled(busy || sample != nil || !idle)
+            Button("Connect using this address") { connect() }
+                .disabled(busy || sample != nil || !idle || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             if let device {
                 LabeledContent("Model / firmware", value: "\(device.model) / \(device.firmware)")
             }
@@ -317,17 +322,37 @@ struct ENSPIRELibraryView: View {
         return String(format: "%d:%02d", n / 60, n % 60)
     }
 
-    private func connect() {
+    private func connect(automatic: Bool = false) {
         guard !busy, idle, sample == nil else { return }
         busy = true; message = ""; statusError = ""; connectionStage = "Identifying piano…"
         client = nil; device = nil; songs = []; selectedID = nil; status = nil
         let input = address
+        let expectedID = savedDeviceID.isEmpty ? nil : savedDeviceID
         Task { @MainActor in
             defer { busy = false; connectionStage = "" }
             var stage = "Identify piano"
             do {
-                let candidate = try ENSPIRECatalog(address: input)
-                device = try await candidate.identify()
+                let candidate: ENSPIRECatalog
+                let identified: ENSPIRECatalog.Device
+                if automatic {
+                    if let remembered = try? ENSPIRECatalog(address: input),
+                       let reply = try? await remembered.identify(timeout: 1.5),
+                       expectedID == nil || reply.id == expectedID {
+                        candidate = remembered; identified = reply
+                    } else {
+                        connectionStage = "Finding Disklavier on Wi-Fi…"
+                        let found = try await ENSPIRECatalog.discover(preferred: input, expectedID: expectedID)
+                        candidate = try ENSPIRECatalog(address: found.address)
+                        identified = found.device
+                    }
+                } else {
+                    candidate = try ENSPIRECatalog(address: input)
+                    identified = try await candidate.identify()
+                }
+                device = identified
+                address = candidate.address
+                savedAddress = candidate.address
+                savedDeviceID = identified.id
                 client = candidate
                 stage = "Read built-in songs"; connectionStage = "Reading Yamaha library…"
                 songs = try await candidate.songs()
@@ -337,7 +362,7 @@ struct ENSPIRELibraryView: View {
                 if onSelectSong != nil && !songs.isEmpty { search = ""; browse = true }
             } catch {
                 let detail = error as NSError
-                message = stage + " failed: " + error.localizedDescription + " (\(detail.domain) \(detail.code)). Check iPad Settings → Privacy & Security → Local Network and verify the address in Safari."
+                message = stage + " failed: " + error.localizedDescription + " (\(detail.domain) \(detail.code)). Check iPad Settings → Privacy & Security → Local Network or enter the piano's current IP address manually."
                 connectionAlert = true
             }
         }
