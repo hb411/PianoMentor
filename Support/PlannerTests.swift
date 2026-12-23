@@ -63,7 +63,39 @@ import AudioToolbox
         #if canImport(AudioToolbox)
         if CommandLine.arguments.count > 1 { verifyBundledBach(CommandLine.arguments[1]) }
         #endif
-        print("MIDI recording export tests passed")
+        do {
+            let original = MIDIRecording.encode([
+                .init(seconds: 0, status: 0xB0, data1: 64, data2: 90),
+                .init(seconds: 0.125, status: 0x90, data1: 60, data2: 80),
+                .init(seconds: 0.25, status: 0x80, data1: 60, data2: 32),
+                .init(seconds: 0.3, status: 0x90, data1: 62, data2: 70),
+                .init(seconds: 0.4, status: 0x80, data1: 62, data2: 0),
+                .init(seconds: 0.8, status: 0xB0, data1: 64, data2: 0)
+            ], endTime: 1.0)
+            var edit = try MIDIRecordingEdit(data: original)
+            precondition(edit.notes.count == 2 && edit.sustainCount == 2)
+            close(edit.notes[0].duration, 0.125)
+            edit.notes[0].velocity = 65
+            edit.notes[0].duration = 0.25
+            edit.notes.removeLast()
+            edit.notes.append(.init(pitch: 67, start: 0.5, duration: 0.25))
+            let result = try MIDIRecordingEdit(data: edit.encode())
+            precondition(result.notes.count == 2 && result.notes[1].pitch == 67)
+            precondition(result.notes[0].velocity == 65 && result.notes[0].releaseVelocity == 32)
+            close(result.notes[0].duration, 0.25)
+            close(result.notes[1].start, 0.5)
+            precondition(result.controllerEvents == edit.controllerEvents)
+            close(result.endTime, 1)
+            edit.bpm = 90
+            let slowerGrid = try MIDIRecordingEdit(data: edit.encode())
+            precondition(abs(slowerGrid.bpm - 90) < 0.01)
+            precondition(abs(slowerGrid.notes[0].start - 0.125) < 0.002)
+            precondition(abs(slowerGrid.controllerEvents[1].seconds - 0.8) < 0.002)
+            edit.notes.append(.init(pitch: 60, start: 0.2, duration: 0.2))
+            do { _ = try edit.encode(); fatalError("Overlapping note accepted") } catch MIDIRecordingEdit.EditError.overlap {}
+            do { _ = try MIDIRecordingEdit(data: Data([0,1,2])); fatalError("Invalid file accepted") } catch MIDIRecordingEdit.EditError.unsupported {}
+        } catch { fatalError("Recording editor regression: \(error)") }
+        print("MIDI recording export and editing tests passed")
         print("Mechanical planner tests passed: short notes, repeated pitch, unison, fast repetition, sustain and tempo")
     }
     #if canImport(AudioToolbox)
