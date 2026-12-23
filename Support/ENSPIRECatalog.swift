@@ -8,10 +8,12 @@ import FoundationNetworking
 struct ENSPIRECatalog {
     enum Failure: LocalizedError {
         case invalidAddress, invalidResponse, unidentifiedDevice, refused, noSongs
+        case unexpectedHTTPStatus(Int)
         var errorDescription: String? {
             switch self {
             case .invalidAddress: return "Enter the piano's private IPv4 address, for example 192.168.1.25."
             case .invalidResponse: return "Unexpected reply. Check the ENSPIRE firmware and local network access."
+            case .unexpectedHTTPStatus(let code): return "Piano returned HTTP \(code)."
             case .unidentifiedDevice: return "The address did not identify itself as an ENSPIRE."
             case .refused: return "The piano declined the request. Check the controller and connection."
             case .noSongs: return "The piano reported no built-in songs."
@@ -65,11 +67,11 @@ struct ENSPIRECatalog {
         case stop = "stop"
     }
 
-    private func request(_ command: Command, songID: Int? = nil) async throws -> Data {
+    private func request(_ command: Command, songID: Int? = nil, rootIdentity: Bool = false) async throws -> Data {
         var url = URLComponents()
         url.scheme = "http"
         url.host = address
-        url.path = "/api/1.0/" + command.rawValue
+        url.path = rootIdentity && command == .identity ? "/" : "/api/1.0/" + command.rawValue
         if command == .catalogue || command == .play {
             var query = [URLQueryItem(name: "group", value: "built_in_songs")]
             if let songID { query.append(URLQueryItem(name: "id", value: String(songID))) }
@@ -86,8 +88,9 @@ struct ENSPIRECatalog {
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse,
-              http.statusCode == 200, http.url == endpoint, data.count <= 2_000_000 else { throw Failure.invalidResponse }
+        guard let http = response as? HTTPURLResponse, http.url == endpoint else { throw Failure.invalidResponse }
+        guard http.statusCode == 200 else { throw Failure.unexpectedHTTPStatus(http.statusCode) }
+        guard data.count <= 2_000_000 else { throw Failure.invalidResponse }
         return data
     }
 
@@ -108,7 +111,7 @@ struct ENSPIRECatalog {
 
     private static func object(_ data: Data) throws -> [String: Any] {
         let data = clean(data)
-        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.invalidResponse }
+        guard let object = try? JSONSerialization.jsonObject(with: data), let value = object as? [String: Any] else { throw Failure.invalidResponse }
         return value
     }
 
@@ -163,7 +166,18 @@ struct ENSPIRECatalog {
         guard string(try object(data)["status"]) == "ok" else { throw Failure.refused }
     }
 
-    func identify() async throws -> Device { try Self.decodeDevice(await request(.identity)) }
+    func identify() async throws -> Device {
+        do { return try Self.decodeDevice(await request(.identity)) }
+        catch let failure as Failure {
+            switch failure {
+            case .unexpectedHTTPStatus(_), .invalidResponse, .unidentifiedDevice:
+                // The owner's ENSPIRE 5.25.01 also serves device identity at its HTTP root.
+                // Keep the address validation and no-redirect restrictions.
+                return try Self.decodeDevice(await request(.identity, rootIdentity: true))
+            default: throw failure
+            }
+        }
+    }
     func songs() async throws -> [Song] { try Self.decodeCatalogue(await request(.catalogue)) }
     func playback() async throws -> Playback { try Self.decodePlayback(await request(.status)) }
     func play(_ song: Song) async throws {
