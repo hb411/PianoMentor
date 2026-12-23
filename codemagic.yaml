@@ -1053,6 +1053,7 @@ workflows:
               private var outputLastPublish = 0.0
               @Published var mechanicalLegacyPackets = false { didSet { saveOutputProfile() } }
               @Published private(set) var songDisplayID = UUID()
+              @Published private(set) var scoreOriginalSustainEvents: Int? = nil
               @Published private(set) var scoreGroups: [[Int]] = []
               @Published private(set) var scorePosition = -1
               @Published private(set) var scoreDurations: [[Double]] = []
@@ -1131,6 +1132,7 @@ workflows:
                   outputTrace.removeAll()
                   outputLastPublish = 0
                   outputAttempts = 0; outputFailures = 0; outputAttacks = 0; outputReleases = 0; outputPedalMessages = 0
+                  scoreOriginalSustainEvents = nil
                   scoreGroups = []
                   scoreDurations = []
                   scorePosition = -1
@@ -1158,6 +1160,7 @@ workflows:
                   let requestedBeat = ScorePractice.startingBeat(requested: fromBeat, loop: loop)
                   let loopEndTime = loop.map { song.seconds(at: $0.end) }
                   var noteSpans: [MechanicalPlanner.Note] = []
+                  scoreOriginalSustainEvents = song.pedals.count
                   var pedalEvents = song.pedals
                   let inferredHands = song.handAssignments()
                   let bundledBach = url.lastPathComponent == "Bach - Prelude in C BWV 846.mid"
@@ -1189,8 +1192,8 @@ workflows:
                   scoreMeter = meters.first.map { "\($0.numerator)/\($0.denominator)" } ?? "4/4"
                   scoreMeasures = ScoreTiming.measureStarts(meters: meters, through: lastBeat)
                   scoreGuides = ScoreTiming.halfMeasureGuides(measures: scoreMeasures, meters: meters, through: lastBeat)
-                  let originalPedals = pedalEvents.count
-                  if mechanicalSustain && assistedSustain && pedalEvents.isEmpty {
+                  let originalPedals = song.pedals.count
+                  if mechanicalSustain && assistedSustain && song.pedals.isEmpty {
                       let pedalBoundaries = scoreMeasures.map { song.seconds(at: $0) }
                       let end = noteSpans.map { $0.end }.max() ?? 0
                       pedalEvents = ScoreTiming.assistedPedal(boundaries: pedalBoundaries, end: end, speed: songTempo)
@@ -2553,6 +2556,7 @@ workflows:
                               songSearch = ""
                               selectedPlaylist = ""
                               favoritesOnly = false
+                              addToRepertoireIfRoom(file.url)
                               openSong(file.url)
                           }
                       } catch { downloadMessage = error.localizedDescription }
@@ -2579,6 +2583,11 @@ workflows:
                   importedSongs = unique.values.sorted {
                       $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
                   }
+                  // Seed only existing personal imports once, never auto-fill the test catalogue.
+                  if !repertoireInitialized {
+                      saveRepertoire(Array(importedSongs.filter { classicalTrack($0) == nil }.prefix(5)).map(\.lastPathComponent))
+                      repertoireInitialized = true
+                  }
               }
               private func importSelected(_ chosen: [URL]) {
                   guard !chosen.isEmpty else { return }
@@ -2601,6 +2610,7 @@ workflows:
                           composerFilter = ""
                           favoritesOnly = false
                           if page == .midi, !midi.isPlaying, result.files.count == 1, result.failures.isEmpty, let file = result.files.first {
+                              addToRepertoireIfRoom(file.url)
                               openSong(file.url)
                           } else if page == .midi, selectedSong == nil, !midi.isPlaying, let song = result.files.first?.url {
                               selectedSong = song
@@ -2668,6 +2678,35 @@ workflows:
               @State private var composerFilter = ""
               @State private var musicCredits: ClassicalTrack?
               @State private var songSearch = ""
+              @State private var showLibraryBrowser = false
+              @AppStorage("midiCurrentRepertoire") private var repertoireJSON = "[]"
+              @AppStorage("midiCurrentRepertoireInitialized") private var repertoireInitialized = false
+              private var repertoireNames: [String] {
+                  Array(((try? JSONDecoder().decode([String].self, from: Data(repertoireJSON.utf8))) ?? []).prefix(5))
+              }
+              private var currentRepertoire: [URL] {
+                  repertoireNames.compactMap { name in importedSongs.first { $0.lastPathComponent == name } }
+              }
+              private func saveRepertoire(_ names: [String]) {
+                  if let data = try? JSONEncoder().encode(Array(names.prefix(5))),
+                     let value = String(data: data, encoding: .utf8) { repertoireJSON = value }
+              }
+              private func addToRepertoireIfRoom(_ song: URL) {
+                  var names = currentRepertoire.map(\.lastPathComponent)
+                  guard names.count < 5, !names.contains(song.lastPathComponent) else { return }
+                  names.append(song.lastPathComponent)
+                  saveRepertoire(names)
+              }
+              private func toggleRepertoire(_ song: URL) {
+                  if repertoireNames.contains(song.lastPathComponent) {
+                      saveRepertoire(repertoireNames.filter { $0 != song.lastPathComponent })
+                  } else {
+                      addToRepertoireIfRoom(song)
+                  }
+              }
+              private func openLibraryBrowser() {
+                  showLibraryBrowser = true
+              }
               @AppStorage("scoreZoom") private var scoreZoom = 1.0
               @AppStorage("favoriteMIDIFiles") private var favoriteMIDIFiles = "[]"
               @State private var favoritesOnly = false
@@ -2757,84 +2796,10 @@ workflows:
               }
               private var songSidebar: some View {
                   List {
-                      Section("Songs") {
-                          musicSourceControls
-                          Button { showDownloadSources = true } label: { Label("Download MIDI Music", systemImage: "arrow.down.circle.fill") }
-                          Button { startImport(.files) } label: { Label("Import MIDI files", systemImage: "doc.badge.plus") }
-                              .disabled(libraryBusy)
-                          Button { startImport(.folder) } label: { Label("Import entire folder", systemImage: "folder.badge.plus") }
-                              .disabled(libraryBusy)
-                          Text("Choose downloaded MIDI files from Files, or a folder of pieces. Unzip ZIP collections in Files first.")
-                              .font(.caption).foregroundStyle(.secondary)
-                          if syncBookmark.isEmpty {
-                              Button { startImport(.linkedFolder) } label: { Label("Link a download folder", systemImage: "folder.badge.gearshape") }
-                                  .disabled(libraryBusy)
-                          } else {
-                              Label(syncFolderName, systemImage: "folder").font(.caption)
-                              if !syncMessage.isEmpty { Text(syncMessage).font(.caption).foregroundStyle(.secondary) }
-                              Button { synchronizeFolder() } label: { Label(syncBusy ? "Checking folder…" : "Sync new MIDI files", systemImage: "arrow.clockwise") }
-                                  .disabled(libraryBusy)
-                              Menu("Linked folder options") {
-                                  Button("Change folder") { startImport(.linkedFolder) }
-                                  Button("Disconnect folder", role: .destructive) {
-                                      syncBookmark = Data(); syncFolderName = ""; syncFingerprints = [:]; syncMessage = ""
-                                  }
-                              }.disabled(libraryBusy)
+                      Section {
+                          Button { openLibraryBrowser() } label: {
+                              Label("Browse music library (\(importedSongs.count))", systemImage: "music.note.list")
                           }
-                          Text("\(importedSongs.count) songs · offline library").font(.caption).foregroundStyle(.secondary)
-                          if importBusy { ProgressView("Importing…") }
-                          if !importMessage.isEmpty { Text(importMessage).font(.caption).foregroundStyle(.secondary) }
-                          if !importError.isEmpty { Text(importError).font(.caption).foregroundStyle(.red) }
-                          HStack {
-                              Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                              TextField("Search songs", text: $songSearch)
-                              if !songSearch.isEmpty { Button { songSearch = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless) }
-                          }
-                          Picker("Collection", selection: $selectedPlaylist) {
-                              Text("All music").tag("")
-                              ForEach(playlistNames, id: \.self) { Text($0).tag($0) }
-                          }
-                          HStack {
-                              Button { beginPlaylist() } label: { Label("New playlist", systemImage: "plus.circle") }
-                                  .buttonStyle(.borderless)
-                              Spacer()
-                              if !selectedPlaylist.isEmpty {
-                                  Button(role: .destructive) { removeSelectedPlaylist() } label: { Image(systemName: "trash") }
-                                      .buttonStyle(.borderless).accessibilityLabel("Remove playlist only")
-                              }
-                          }
-                          Toggle("Favorites only", isOn: $favoritesOnly)
-                          ForEach(filteredSongs, id: \.self) { song in
-                              HStack(spacing: 8) {
-                                  Button { openSong(song) } label: {
-                                      HStack(spacing: 8) {
-                                          Image(systemName: selectedSong == song ? "music.note.list" : "music.note")
-                                          Text(displaySongName(song)).multilineTextAlignment(.leading)
-                                          Spacer(minLength: 0)
-                                          Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                                      }.contentShape(Rectangle())
-                                  }.buttonStyle(.borderless)
-                                  Button { toggleFavorite(song) } label: {
-                                      Image(systemName: favoriteNames.contains(song.lastPathComponent) ? "star.fill" : "star")
-                                  }.buttonStyle(.borderless)
-                                  .accessibilityLabel(favoriteNames.contains(song.lastPathComponent) ? "Remove favorite" : "Add favorite")
-                                  Menu {
-                                      if let track = classicalTrack(song) {
-                                          Button { musicCredits = track } label: { Label("Music source and license", systemImage: "info.circle") }
-                                      }
-                                      ShareLink(item: song) { Label("Share original MIDI", systemImage: "square.and.arrow.up") }
-                                      Button { beginPlaylist(for: song) } label: { Label("New playlist", systemImage: "plus") }
-                                      ForEach(playlistNames, id: \.self) { playlist in
-                                          Button { toggleSong(song, in: playlist) } label: {
-                                              Label(playlist, systemImage: playlists[playlist]?.contains(song.lastPathComponent) == true ? "checkmark" : "music.note.list")
-                                          }
-                                      }
-                                  } label: { Image(systemName: "ellipsis.circle") }
-                                  .buttonStyle(.borderless).accessibilityLabel("Song options")
-                              }
-                              .listRowBackground(selectedSong == song ? Color.blue.opacity(0.10) : nil)
-                          }
-                          if filteredSongs.isEmpty { Text("No matching MIDI songs").font(.caption).foregroundStyle(.secondary) }
                       }
                       Section("Playback settings") {
                           HStack {
@@ -2843,8 +2808,17 @@ workflows:
                               Text("\(Int(midi.songTempo * 100))%").monospacedDigit()
                           }
 
+                          if let count = midi.scoreOriginalSustainEvents {
+                              Label(count > 0 ? "Original sustain: \(count) MIDI events" : "No original sustain data",
+                                    systemImage: count > 0 ? "checkmark.circle" : "info.circle")
+                                  .font(.caption).foregroundStyle(.secondary)
+                          }
                           Toggle("Add pedal when MIDI has none", isOn: $midi.assistedSustain)
-                              .disabled(midi.isPlaying || !midi.mechanicalSustain)
+                              .disabled(midi.isPlaying || midi.isGuiding || !midi.mechanicalSustain || (midi.scoreOriginalSustainEvents ?? 0) > 0)
+                          if midi.scoreOriginalSustainEvents == 0 {
+                              Text("Optional estimated sustain; not the original performance's pedaling.")
+                                  .font(.caption).foregroundStyle(.secondary)
+                          }
                           DisclosureGroup("Advanced settings", isExpanded: $advancedLibrarySettings) {
                           Toggle("Internal audio", isOn: Binding(get: { midi.localAudio }, set: { midi.setLocalAudio($0) }))
                               .disabled(!midi.canChangeSongSettings)
@@ -2880,7 +2854,7 @@ workflows:
                           }
                           Toggle("Transmit original sustain pedal", isOn: $midi.mechanicalSustain)
                               .disabled(midi.isPlaying)
-                          Text("Optional pedal changes at bar boundaries; original CC64 is preserved when present.")
+                          Text("Estimated sustain changes at bar boundaries only when the entire MIDI file has no original CC64 commands.")
                               .font(.caption).foregroundStyle(.secondary)
                           Button("Test Disklavier sustain pedal (2 seconds)") { midi.testSustainPedal() }
                               .disabled(midi.isPlaying || midi.localAudio)
@@ -2921,8 +2895,135 @@ workflows:
 
                           }
                       }
+                      Section("Current repertoire (\(currentRepertoire.count)/5)") {
+                          ForEach(currentRepertoire, id: \.self) { song in
+                              HStack(spacing: 8) {
+                                  Button { openSong(song) } label: {
+                                      HStack(spacing: 8) {
+                                          Image(systemName: selectedSong == song ? "music.note.list" : "music.note")
+                                          Text(displaySongName(song)).multilineTextAlignment(.leading)
+                                          Spacer(minLength: 0)
+                                      }.contentShape(Rectangle())
+                                  }.buttonStyle(.borderless)
+                                  Button { toggleFavorite(song) } label: {
+                                      Image(systemName: favoriteNames.contains(song.lastPathComponent) ? "star.fill" : "star")
+                                  }.buttonStyle(.borderless)
+                                  .accessibilityLabel(favoriteNames.contains(song.lastPathComponent) ? "Remove favorite" : "Add favorite")
+                                  Button { toggleRepertoire(song) } label: { Image(systemName: "minus.circle") }
+                                      .buttonStyle(.borderless).accessibilityLabel("Remove from current repertoire")
+                              }
+                              .listRowBackground(selectedSong == song ? Color.blue.opacity(0.10) : nil)
+                          }
+                          if currentRepertoire.isEmpty {
+                              Text("Browse the library and tap + beside up to five pieces to keep here.").font(.caption).foregroundStyle(.secondary)
+                          }
+                      }
+                      Section("Add music") {
+                          Button { showDownloadSources = true } label: { Label("Download MIDI Music", systemImage: "arrow.down.circle.fill") }
+                          Button { startImport(.files) } label: { Label("Import MIDI files", systemImage: "doc.badge.plus") }
+                              .disabled(libraryBusy)
+                          Button { startImport(.folder) } label: { Label("Import entire folder", systemImage: "folder.badge.plus") }
+                              .disabled(libraryBusy)
+                          Text("Choose downloaded MIDI files from Files, or a folder of pieces. Unzip ZIP collections in Files first.")
+                              .font(.caption).foregroundStyle(.secondary)
+                          if syncBookmark.isEmpty {
+                              Button { startImport(.linkedFolder) } label: { Label("Link a download folder", systemImage: "folder.badge.gearshape") }
+                                  .disabled(libraryBusy)
+                          } else {
+                              Label(syncFolderName, systemImage: "folder").font(.caption)
+                              if !syncMessage.isEmpty { Text(syncMessage).font(.caption).foregroundStyle(.secondary) }
+                              Button { synchronizeFolder() } label: { Label(syncBusy ? "Checking folder…" : "Sync new MIDI files", systemImage: "arrow.clockwise") }
+                                  .disabled(libraryBusy)
+                              Menu("Linked folder options") {
+                                  Button("Change folder") { startImport(.linkedFolder) }
+                                  Button("Disconnect folder", role: .destructive) {
+                                      syncBookmark = Data(); syncFolderName = ""; syncFingerprints = [:]; syncMessage = ""
+                                  }
+                              }.disabled(libraryBusy)
+                          }
+                          Text("\(importedSongs.count) songs · offline library").font(.caption).foregroundStyle(.secondary)
+                          if importBusy { ProgressView("Importing…") }
+                          if !importMessage.isEmpty { Text(importMessage).font(.caption).foregroundStyle(.secondary) }
+                          if !importError.isEmpty { Text(importError).font(.caption).foregroundStyle(.red) }
+                      }
                   }
                   .listStyle(.insetGrouped)
+              }
+              private var musicLibraryBrowser: some View {
+                  NavigationStack {
+                      List {
+                          Section {
+                              Text("\(currentRepertoire.count) of 5 repertoire slots used. Tap + to add a piece or ✓ to remove it. Tap a title to open it.")
+                                  .font(.caption).foregroundStyle(.secondary)
+                              musicSourceControls
+                          HStack {
+                              Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                              TextField("Search songs", text: $songSearch)
+                              if !songSearch.isEmpty { Button { songSearch = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless) }
+                          }
+                          Picker("Collection", selection: $selectedPlaylist) {
+                              Text("All music").tag("")
+                              ForEach(playlistNames, id: \.self) { Text($0).tag($0) }
+                          }
+                          HStack {
+                              Button { beginPlaylist() } label: { Label("New playlist", systemImage: "plus.circle") }
+                                  .buttonStyle(.borderless)
+                              Spacer()
+                              if !selectedPlaylist.isEmpty {
+                                  Button(role: .destructive) { removeSelectedPlaylist() } label: { Image(systemName: "trash") }
+                                      .buttonStyle(.borderless).accessibilityLabel("Remove playlist only")
+                              }
+                          }
+                          Toggle("Favorites only", isOn: $favoritesOnly)
+                          ForEach(filteredSongs, id: \.self) { song in
+                              HStack(spacing: 8) {
+                                  Button { openSong(song); showLibraryBrowser = false } label: {
+                                      HStack(spacing: 8) {
+                                          Image(systemName: selectedSong == song ? "music.note.list" : "music.note")
+                                          Text(displaySongName(song)).multilineTextAlignment(.leading)
+                                          Spacer(minLength: 0)
+                                          Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                      }.contentShape(Rectangle())
+                                  }.buttonStyle(.borderless)
+                                  Button { toggleRepertoire(song) } label: {
+                                      Image(systemName: repertoireNames.contains(song.lastPathComponent) ? "checkmark.circle.fill" : "plus.circle")
+                                  }.buttonStyle(.borderless)
+                                  .disabled(!repertoireNames.contains(song.lastPathComponent) && currentRepertoire.count >= 5)
+                                  .accessibilityLabel(repertoireNames.contains(song.lastPathComponent) ? "Remove from current repertoire" : "Add to current repertoire")
+                                  Button { toggleFavorite(song) } label: {
+                                      Image(systemName: favoriteNames.contains(song.lastPathComponent) ? "star.fill" : "star")
+                                  }.buttonStyle(.borderless)
+                                  .accessibilityLabel(favoriteNames.contains(song.lastPathComponent) ? "Remove favorite" : "Add favorite")
+                                  Menu {
+                                      if let track = classicalTrack(song) {
+                                          Button { musicCredits = track } label: { Label("Music source and license", systemImage: "info.circle") }
+                                      }
+                                      ShareLink(item: song) { Label("Share original MIDI", systemImage: "square.and.arrow.up") }
+                                      Button { beginPlaylist(for: song) } label: { Label("New playlist", systemImage: "plus") }
+                                      ForEach(playlistNames, id: \.self) { playlist in
+                                          Button { toggleSong(song, in: playlist) } label: {
+                                              Label(playlist, systemImage: playlists[playlist]?.contains(song.lastPathComponent) == true ? "checkmark" : "music.note.list")
+                                          }
+                                      }
+                                  } label: { Image(systemName: "ellipsis.circle") }
+                                  .buttonStyle(.borderless).accessibilityLabel("Song options")
+                              }
+                              .listRowBackground(selectedSong == song ? Color.blue.opacity(0.10) : nil)
+                          }
+                          if filteredSongs.isEmpty { Text("No matching MIDI songs").font(.caption).foregroundStyle(.secondary) }
+                          }
+                      }
+                      .listStyle(.insetGrouped)
+                      .navigationTitle("Music Library")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar { Button("Done") { showLibraryBrowser = false } }
+                      .sheet(item: $musicCredits) { track in musicCreditsView(track) }
+                      .alert("New playlist", isPresented: $creatingPlaylist) {
+                          TextField("Playlist name", text: $newPlaylistName)
+                          Button("Create") { createPlaylist() }
+                          Button("Cancel", role: .cancel) { addToNewPlaylist = nil }
+                      } message: { Text("Group songs without moving or deleting the original MIDI files.") }
+                  }
               }
               private func songTransport(compact: Bool) -> some View {
                   HStack(spacing: compact ? 6 : 12) {
@@ -3688,7 +3789,7 @@ workflows:
                           refreshSongs()
                           synchronizeFolder()
                           if selectedSong.map({ importedSongs.contains($0) }) != true {
-                              selectedSong = importedSongs.first
+                              selectedSong = currentRepertoire.first ?? importedSongs.first
                           }
                           if let selectedSong, !midi.hasPreparedSong(selectedSong) { midi.prepareSong(selectedSong) }
                       }
@@ -3864,12 +3965,9 @@ workflows:
                           importError = error.localizedDescription
                       }
                   }
-                  .sheet(item: $musicCredits) { track in musicCreditsView(track) }
-                  .alert("New playlist", isPresented: $creatingPlaylist) {
-                      TextField("Playlist name", text: $newPlaylistName)
-                      Button("Create") { createPlaylist() }
-                      Button("Cancel", role: .cancel) { addToNewPlaylist = nil }
-                  } message: { Text("Group songs without moving or deleting the original MIDI files.") }
+                  .sheet(isPresented: $showLibraryBrowser) {
+                      musicLibraryBrowser.presentationDetents([.large])
+                  }
                   .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
                   .tint([Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))])
                   .onDisappear { midi.stopPlayback() }
