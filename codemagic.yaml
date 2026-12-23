@@ -3372,7 +3372,7 @@ workflows:
                       if !compact { Text(midi.pedalDown ? "Pedal down" : "Pedal up").foregroundStyle(midi.pedalDown ? Color.blue : Color.secondary) }
                   }.buttonStyle(.bordered).font(compact ? .caption : .body)
               }
-              private var songPracticeBar: some View {
+              private var songPracticeActions: some View {
                   HStack(spacing: 6) {
                       Button { navigate(.practice) } label: { Label("Practice", systemImage: "slider.horizontal.3") }
                           .buttonStyle(.bordered)
@@ -3392,9 +3392,72 @@ workflows:
                           Image(systemName: "repeat").foregroundStyle(midi.songLoopEnabled ? Color.accentColor : Color.secondary)
                       }.buttonStyle(.bordered).disabled(midi.isPlaying || midi.isGuiding)
                        .accessibilityLabel(midi.songLoopEnabled ? "Disable loop" : "Enable loop")
-                      Spacer(minLength: 0)
-                      if midi.songTranspose != 0 { Text(String(format: "%+d", midi.songTranspose)).font(.caption.monospacedDigit()) }
+                  }.font(.caption)
+              }
+
+              // Available in both the library preview and full-screen song player.
+              // Use the same MIDI rebuild path as the Practice panel, never a separate offset.
+              private var songTransposeControl: some View {
+                  let offset = midi.songTranspose
+                  let offsetText = offset == 0 ? "0" : String(format: "%+d", offset)
+                  let canTranspose = selectedSong.map { midi.hasPreparedSong($0) } == true && midi.canChangeSongSettings && midi.countInRemaining == 0 && !midi.isRecordingInput
+                  return Menu {
+                      if let song = selectedSong {
+                          Button {
+                              midi.setSongTranspose(offset - 1, url: song)
+                          } label: { Label("Down one semitone", systemImage: "minus") }
+                              .disabled(offset <= -12)
+                          Button {
+                              midi.setSongTranspose(offset + 1, url: song)
+                          } label: { Label("Up one semitone", systemImage: "plus") }
+                              .disabled(offset >= 12)
+                          Button {
+                              midi.setSongTranspose(0, url: song)
+                          } label: { Label("Original key (0)", systemImage: "arrow.uturn.backward") }
+                              .disabled(offset == 0)
+                          Picker("Choose semitones", selection: Binding(
+                              get: { midi.songTranspose },
+                              set: { midi.setSongTranspose($0, url: song) }
+                          )) {
+                              ForEach(-12...12, id: \.self) { value in
+                                  Text(value == 0 ? "Original key (0)" : String(format: "%+d semitones", value)).tag(value)
+                              }
+                          }
+                      }
+                  } label: {
+                      Text("Transpose " + offsetText).font(.caption.weight(.medium)).monospacedDigit()
+                          .fixedSize(horizontal: true, vertical: false)
+                  }
+                  .buttonStyle(.bordered)
+                  .tint(offset == 0 ? Color.accentColor : Color.orange)
+                  .disabled(!canTranspose)
+                  .accessibilityLabel("Transpose")
+                  .accessibilityValue(offset == 0 ? "Original key" : offsetText + " semitones")
+                  .accessibilityHint("Changes the displayed score and the MIDI playback key.")
+              }
+              private var songHandIndicator: some View {
+                  Group {
                       if midi.songPracticeHand != .both { Text(midi.songPracticeHand.rawValue).font(.caption) }
+                  }
+              }
+              private var songPracticeBar: some View {
+                  ViewThatFits(in: .horizontal) {
+                      HStack(spacing: 6) {
+                          songPracticeActions.fixedSize(horizontal: true, vertical: false)
+                          Spacer(minLength: 0)
+                          songHandIndicator.fixedSize(horizontal: true, vertical: false)
+                          songTransposeControl.fixedSize(horizontal: true, vertical: false)
+                      }
+                      VStack(alignment: .leading, spacing: 4) {
+                          HStack {
+                              songTransposeControl
+                              Spacer(minLength: 0)
+                              songHandIndicator
+                          }
+                          ScrollView(.horizontal, showsIndicators: false) {
+                              songPracticeActions.fixedSize(horizontal: true, vertical: false)
+                          }
+                      }
                   }.font(.caption)
               }
               private var songPracticePanel: some View {
