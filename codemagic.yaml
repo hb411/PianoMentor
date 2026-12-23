@@ -4924,6 +4924,10 @@ workflows:
                           context.stroke(path, with: .foreground, lineWidth: 1)
                       }
                       let columnWidth = max(1, (size.width - 58) / 4)
+                      // Native playback has no score timeline: position recent
+                      // attacks at readable, bounded spacing beside the clefs.
+                      let nativeStart = min(max(48, spacing * 8), max(48, size.width * 0.3))
+                      let nativeColumnWidth = max(1, min((size.width - nativeStart - 12) / 4, max(32, spacing * 7)))
                       let headWidth = spacing * 2.5
                       let headHeight = spacing * 1.7
                       for degree in [18,20,22,24,26,30,32,34,36,38] {
@@ -4932,7 +4936,9 @@ workflows:
                       context.draw(Text("𝄞").font(.system(size: spacing * 8)), at: CGPoint(x: 18, y: y(32)))
                       context.draw(Text("𝄢").font(.system(size: spacing * 6)), at: CGPoint(x: 18, y: y(24)))
                       for (column, group) in groups.enumerated() {
-                      let center = liveMode ? size.width / 2 : 48 + CGFloat(column) * columnWidth
+                      let center = liveMode ? size.width / 2 : (recordedAttacks != nil
+                          ? nativeStart + CGFloat(column) * nativeColumnWidth
+                          : 48 + CGFloat(column) * columnWidth)
                       var previousDegree: Int? = nil
                       var displaced = false
                       var accidentalDegrees: [Int] = []
@@ -4985,8 +4991,8 @@ workflows:
                   .onAppear { if !liveMode && recordedAttacks == nil { capture([], notes) } }
                   .onChange(of: notes) { previous, current in if !liveMode && recordedAttacks == nil { capture(previous, current) } }
                   .task(id: notes) {
-                      // Native note history is kept during rests; other views
-                      // retain their existing idle clearing behavior.
+                      // The native player supplies its own time-limited history;
+                      // other views retain their existing idle clearing behavior.
                       guard recordedAttacks == nil, !liveMode, notes.isEmpty else { return }
                       do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
                       guard !Task.isCancelled else { return }
