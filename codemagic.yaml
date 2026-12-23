@@ -25,7 +25,7 @@ workflows:
           set -e
           mkdir -p PianoMentor
           cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift PianoMentor/
-          cp Support/ENSPIRECatalog.swift Support/ENSPIRELibraryView.swift Support/QuickTourView.swift PianoMentor/
+          cp Support/ENSPIRECatalog.swift Support/ENSPIRELibraryView.swift Support/ENSPIREPlayerView.swift Support/QuickTourView.swift PianoMentor/
           python3 - <<'PY'
           import plistlib
           with open('PianoMentorLocalNetwork.plist', 'wb') as f:
@@ -2931,6 +2931,28 @@ workflows:
               @State private var songSearch = ""
               @State private var showLibraryBrowser = false
               @State private var showENSPIREMonitor = false
+              @State private var browseNativeForPlayer = false
+              @State private var nativeSelection: ENSPIRENativeSelection?
+              private func browseNativeSongs() {
+                  guard !midi.isPlaying && !midi.isGuiding && !midi.isRecordingInput else { return }
+                  browseNativeForPlayer = true
+                  showENSPIREMonitor = true
+              }
+              private func openNativeSong(_ client: ENSPIRECatalog, _ song: ENSPIRECatalog.Song) {
+                  guard !midi.isPlaying && !midi.isGuiding && !midi.isRecordingInput else { return }
+                  nativeSelection = ENSPIRENativeSelection(client: client, song: song)
+                  showENSPIREMonitor = false
+                  page = .midi
+                  settingsVisible = false
+                  practiceVisible = false
+                  sidebarVisible = false
+              }
+              private func closeNativeSong() {
+                  nativeSelection = nil
+                  settingsVisible = false
+                  practiceVisible = false
+                  sidebarVisible = true
+              }
               @State private var showQuickTour = false
               @AppStorage("midiCurrentRepertoire") private var repertoireJSON = "[]"
               @AppStorage("midiCurrentRepertoireInitialized") private var repertoireInitialized = false
@@ -3060,7 +3082,10 @@ workflows:
                           Button { openLibraryBrowser() } label: {
                               Label("Browse music library (\(importedSongs.count))", systemImage: "music.note.list")
                           }
-                          Button { showENSPIREMonitor = true } label: {
+                          Button { browseNativeSongs() } label: {
+                              Label("Browse Yamaha built-in songs", systemImage: "music.note.list")
+                          }.disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
+                          Button { browseNativeForPlayer = false; showENSPIREMonitor = true } label: {
                               Label("Disklavier live monitor", systemImage: "pianokeys")
                           }.disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
                       }
@@ -3129,7 +3154,7 @@ workflows:
                           Toggle("Legacy MIDI packet transport", isOn: $midi.mechanicalLegacyPackets)
                               .disabled(midi.isPlaying || midi.localAudio)
                           Section("Disklavier input") {
-                              Button("Open Disklavier live monitor") { showENSPIREMonitor = true }
+                              Button("Open Disklavier live monitor") { browseNativeForPlayer = false; showENSPIREMonitor = true }
                                   .disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
                               Picker("Input source", selection: Binding(get: { midi.selectedSource }, set: { midi.selectSource($0) })) {
                                   Text("All connected sources").tag(Optional<MIDIEndpointRef>.none)
@@ -4159,6 +4184,10 @@ workflows:
               }
 
               private func navigate(_ target: WorkspacePage) {
+                  if nativeSelection != nil {
+                      if target == .midi { withAnimation { sidebarVisible = true } }
+                      return
+                  }
                   // Practice and Settings are utility panels. Preserve active song playback.
                   if target == .practice {
                       if page != .midi { navigate(.midi) }
@@ -4215,11 +4244,19 @@ workflows:
                                       .frame(maxWidth: .infinity, minHeight: 34)
                               }
                               .buttonStyle(.bordered)
+                              .disabled(nativeSelection != nil && item != .midi)
                               .tint((settingsVisible ? item == .settings : (practiceVisible ? item == .practice : page == item)) ? Color.accentColor : Color.secondary)
                           }
                       }.padding(8)
                       Divider()
-                      if settingsVisible {
+                      if let nativeSelection {
+                          List {
+                              Section("Yamaha built-in song") {
+                                  Text(nativeSelection.song.title).font(.headline)
+                                  Text("Use the player to browse or return to imported MIDI music.").font(.caption).foregroundStyle(.secondary)
+                              }
+                          }.listStyle(.insetGrouped)
+                      } else if settingsVisible {
                           settingsPanel
                       } else if practiceVisible {
                           songPracticePanel
@@ -4242,7 +4279,12 @@ workflows:
                   case .chords: chordPreview
                   case .scales: scalePreview
                   case .midi, .practice:
-                      songPreview
+                      if let nativeSelection {
+                          ENSPIREPlayerView(selection: nativeSelection, onClose: closeNativeSong, onBrowse: {
+                              closeNativeSong()
+                              browseNativeSongs()
+                          }).environmentObject(midi).id(nativeSelection.id)
+                      } else { songPreview }
                   }
               }
               var body: some View {
@@ -4273,16 +4315,18 @@ workflows:
                                       Button { showQuickTour = true } label: {
                                           Image(systemName: "questionmark.circle").frame(width: 44, height: 36)
                                       }.accessibilityLabel("Quick tour")
-                                       .disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
+                                       .disabled(nativeSelection != nil || midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
                                       Button {
                                           if settingsVisible && sidebarVisible {
                                               withAnimation { settingsVisible = false; sidebarVisible = false }
                                           } else { navigate(.settings) }
                                       } label: { Image(systemName: "gearshape").frame(width: 44, height: 36) }
                                           .accessibilityLabel(settingsVisible && sidebarVisible ? "Close settings" : "Open settings")
+                                          .disabled(nativeSelection != nil)
                                       if page != .freePlay && page != .settings {
                                           Button { navigate(.freePlay) } label: { Image(systemName: "house").frame(width: 44, height: 36) }
                                               .accessibilityLabel("Free Play")
+                                              .disabled(nativeSelection != nil)
                                       }
                                   }.padding(.horizontal, 4)
                                   workspaceDetail
@@ -4315,7 +4359,11 @@ workflows:
                       }
                   }
                   .sheet(isPresented: $showENSPIREMonitor) {
-                      ENSPIRELibraryView().environmentObject(midi)
+                      if browseNativeForPlayer {
+                          ENSPIRELibraryView(onSelectSong: { client, song in openNativeSong(client, song) }).environmentObject(midi)
+                      } else {
+                          ENSPIRELibraryView().environmentObject(midi)
+                      }
                   }
                   .sheet(isPresented: $showingBluetoothMIDI, onDismiss: { midi.refresh() }) {
                       VStack(spacing: 0) {
