@@ -4310,14 +4310,6 @@ workflows:
                               }
                               VStack(spacing: 0) {
                                   HStack {
-                                      Button { withAnimation { sidebarVisible.toggle() } } label: {
-                                          Image(systemName: "sidebar.left").frame(width: 44, height: 36)
-                                      }.accessibilityLabel(sidebarVisible ? "Hide navigation" : "Show navigation")
-                                       .gesture(DragGesture(minimumDistance: 24).onEnded { value in
-                                           if abs(value.translation.width) > 40 {
-                                               withAnimation { sidebarVisible = value.translation.width > 0 }
-                                           }
-                                       })
                                       Spacer()
                                       if page == .chords || page == .scales || page == .midi {
                                           Text(page.rawValue).font(.headline)
@@ -4339,6 +4331,14 @@ workflows:
                                               .accessibilityLabel("Free Play")
                                               .disabled(nativeSelection != nil)
                                       }
+                                      Button { withAnimation { sidebarVisible.toggle() } } label: {
+                                          Image(systemName: "sidebar.left").frame(width: 44, height: 36)
+                                      }.accessibilityLabel(sidebarVisible ? "Hide navigation" : "Show navigation")
+                                       .gesture(DragGesture(minimumDistance: 24).onEnded { value in
+                                           if abs(value.translation.width) > 40 {
+                                               withAnimation { sidebarVisible = value.translation.width > 0 }
+                                           }
+                                       })
                                   }.padding(.horizontal, 4)
                                   workspaceDetail
                               }.frame(maxWidth: .infinity, maxHeight: .infinity)
