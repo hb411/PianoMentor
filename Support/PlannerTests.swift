@@ -163,10 +163,23 @@ import AudioToolbox
             try original.write(to: legacy)
             try original.write(to: imported)
             precondition(store.isSavedRecording(legacy) && !store.isSavedRecording(imported))
-            precondition(store.savedRecordings() == [legacy])
+            precondition(store.savedRecordings().map { $0.standardizedFileURL.path } == [legacy.standardizedFileURL.path],
+                         "Expected only the earlier recording; found \(store.savedRecordings().map { $0.path })")
+            // Exercise a different directory URL representation and reject symlinks and directories.
+            let alias = root.appendingPathComponent("Library alias", isDirectory: true)
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: store.regularLibrary)
+            let aliasedLegacy = alias.appendingPathComponent(legacy.lastPathComponent)
+            precondition(store.isSavedRecording(aliasedLegacy), "Alias should identify the same recording directory")
+            let linkedImport = store.regularLibrary.appendingPathComponent("MIDI recording linked.mid")
+            try FileManager.default.createSymbolicLink(at: linkedImport, withDestinationURL: imported)
+            let directoryEntry = store.regularLibrary.appendingPathComponent("MIDI recording folder.mid", isDirectory: true)
+            try FileManager.default.createDirectory(at: directoryEntry, withIntermediateDirectories: false)
+            precondition(!store.isSavedRecording(linkedImport) && !store.isSavedRecording(directoryEntry))
+            precondition(store.savedRecordings().map { $0.standardizedFileURL.path } == [legacy.standardizedFileURL.path])
             let captured = try store.capture(original)
             precondition(store.hasDraft && store.isDraft(captured) && !store.isSavedRecording(captured))
-            precondition(store.savedRecordings() == [legacy])
+            precondition(store.savedRecordings().map { $0.standardizedFileURL.path } == [legacy.standardizedFileURL.path],
+                         "Expected only the earlier recording; found \(store.savedRecordings().map { $0.path })")
             do { _ = try store.capture(original); fatalError("Existing draft overwritten") } catch MIDIRecordingEdit.EditError.unsupported {}
             let originalBytes = try Data(contentsOf: store.originalDraft)
             precondition(originalBytes == original)

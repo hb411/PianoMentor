@@ -317,29 +317,40 @@ struct RecordingStore {
     }
     var currentDraft: URL { FileManager.default.fileExists(atPath: workingDraft.path) ? workingDraft : originalDraft }
 
+    // Foundation can return different URL representations for the same file,
+    // particularly relative directory entries and /var versus /private/var on Apple OSes.
+    // Resolve only the directory (never a recording symlink) for classification.
+    private func folderPath(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
     func isDraft(_ url: URL) -> Bool {
-        let path = url.standardizedFileURL.path
-        return path == originalDraft.standardizedFileURL.path || path == workingDraft.standardizedFileURL.path
+        guard url.isFileURL, folderPath(url.deletingLastPathComponent()) == folderPath(draftFolder) else { return false }
+        return url.lastPathComponent == originalDraft.lastPathComponent || url.lastPathComponent == workingDraft.lastPathComponent
     }
     func isSavedRecording(_ url: URL) -> Bool {
-        guard ["mid", "midi"].contains(url.pathExtension.lowercased()) else { return false }
-        let parent = url.deletingLastPathComponent().standardizedFileURL.path
-        return parent == savedFolder.standardizedFileURL.path ||
-            (parent == regularLibrary.standardizedFileURL.path && url.lastPathComponent.hasPrefix("MIDI recording "))
+        guard url.isFileURL, ["mid", "midi"].contains(url.pathExtension.lowercased()) else { return false }
+        let parent = folderPath(url.deletingLastPathComponent())
+        guard parent == folderPath(savedFolder) ||
+            (parent == folderPath(regularLibrary) && url.lastPathComponent.hasPrefix("MIDI recording ")) else { return false }
+        // Use the entry's own type, not the type of a symlink target.
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
+        return (attributes[.type] as? FileAttributeType) == .typeRegular
     }
     func savedRecordings() -> [URL] {
         let fm = FileManager.default
         return [savedFolder, regularLibrary].flatMap { folder in
-            ((try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])) ?? []).filter {
-                guard isSavedRecording($0), let values = try? $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
-                return values.isRegularFile == true && values.isSymbolicLink != true
+            // Enumerate names and construct absolute URLs from the known folder so
+            // callers get the same URL representation as capture/save and playlists.
+            ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).compactMap { name -> URL? in
+                let entry = folder.appendingPathComponent(name, isDirectory: false)
+                return isSavedRecording(entry) ? entry : nil
             }
         }
     }
     func title(for url: URL) -> String {
         if isDraft(url) { return "Unsaved recording" }
         let base = url.deletingPathExtension().lastPathComponent
-        if url.deletingLastPathComponent().standardizedFileURL.path == savedFolder.standardizedFileURL.path,
+        if folderPath(url.deletingLastPathComponent()) == folderPath(savedFolder),
            let suffix = base.range(of: " - rec-", options: .backwards),
            base[suffix.upperBound...].count == 8 {
             return String(base[..<suffix.lowerBound])
