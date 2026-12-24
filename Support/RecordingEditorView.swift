@@ -15,6 +15,7 @@ private struct RecordingMeasureStaff: View {
     let meter: MIDIRecording.Meter
     let grid: Double
     let adding: Bool
+    let previewBeat: Double?
     let onSelect: (UUID) -> Void
     let onAdd: (Int, Double) -> Void
     @AppStorage("showScoreHandColors") private var showHandColors = false
@@ -67,6 +68,11 @@ private struct RecordingMeasureStaff: View {
                     line(CGPoint(x: bx, y: y(38)), CGPoint(x: bx, y: y(18)), color: .secondary.opacity(0.25), width: 0.6)
                     context.draw(Text(String(Int((beat / pulse).rounded()) + 1)).font(.caption2).foregroundColor(.secondary),
                                  at: CGPoint(x: bx, y: y(38) - spacing * 2.2))
+                }
+                if let previewBeat {
+                    let px = min(right, max(left, first + CGFloat(previewBeat - startBeat) * beatWidth))
+                    context.fill(Path(CGRect(x: px - 4, y: 0, width: 8, height: size.height)), with: .color(.blue.opacity(0.20)))
+                    line(CGPoint(x: px, y: 0), CGPoint(x: px, y: size.height), color: .blue, width: 1.5)
                 }
                 if visible.isEmpty {
                     context.draw(Text("𝄻").font(.system(size: spacing * 4)), at: CGPoint(x: (left + right) / 2, y: y(34)))
@@ -130,6 +136,7 @@ private struct RecordingMeasureStaff: View {
             }
             .contentShape(Rectangle())
             .gesture(SpatialTapGesture().onEnded { event in
+                guard previewBeat == nil else { return }
                 let point = event.location
                 if adding {
                     let relative = Double((point.x - first) / beatWidth)
@@ -155,7 +162,18 @@ struct RecordingEditorView: View {
     let url: URL
     let onSave: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var midi: MIDIManager
     @State private var draft: MIDIRecordingEdit?
+    @State private var loadedData: Data?
+    @State private var revision = 0
+    @State private var naming = false
+    @State private var saveName = ""
+    @State private var confirmingDiscard = false
+    @State private var confirmingClose = false
+    @State private var previewURL: URL?
+    @State private var previousTempo: Double?
+    private var isDraft: Bool { RecordingStore().isDraft(url) }
+    private var previewing: Bool { previewURL != nil && midi.isPlaying }
     @State private var selectedID: UUID?
     @State private var undoStack: [MIDIRecordingEdit] = []
     @State private var error = ""
@@ -175,11 +193,12 @@ struct RecordingEditorView: View {
         adding = false
     }
     private func change(_ update: (inout MIDIRecordingEdit) -> Void) {
-        guard var value = draft else { return }
+        guard var value = draft, !previewing else { return }
         undoStack.append(value)
         if undoStack.count > 30 { undoStack.removeFirst() }
         update(&value)
         draft = value
+        revision += 1
         error = ""; message = ""
         if bar >= value.measureCount { selectBar(value.measureCount - 1) }
     }
@@ -211,22 +230,81 @@ struct RecordingEditorView: View {
         } catch { self.error = error.localizedDescription }
     }
     private func undo() {
-        guard let old = undoStack.popLast() else { return }
+        guard !previewing, let old = undoStack.popLast() else { return }
         draft = old
+        revision += 1
         selectBar(bar)
         error = ""; message = "Undone"
     }
-    private func save() {
-        guard let draft else { return }
+    private func performanceData() throws -> Data {
+        if let draft { return try draft.encode() }
+        guard let loadedData else { throw MIDIRecordingEdit.EditError.unsupported }
+        return loadedData
+    }
+    private func persistWorkingDraft() throws {
+        if isDraft, draft != nil { try RecordingStore().updateDraft(try performanceData()) }
+    }
+    private func close() {
+        stopPreview()
         do {
-            let data = try draft.encode()
-            let folder = url.deletingLastPathComponent()
-            let name = String(url.deletingPathExtension().lastPathComponent.prefix(120)) + " - edited " + String(UUID().uuidString.prefix(6))
-            let output = folder.appendingPathComponent(name).appendingPathExtension("mid")
-            try data.write(to: output, options: [.withoutOverwriting])
+            try persistWorkingDraft()
+            if !isDraft && !undoStack.isEmpty { confirmingClose = true }
+            else { dismiss() }
+        } catch {
+            self.error = error.localizedDescription
+            confirmingClose = true
+        }
+    }
+    private func discard() {
+        stopPreview()
+        do {
+            if isDraft { try RecordingStore().discardDraft() }
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+    private func promptName() {
+        stopPreview()
+        if isDraft {
+            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH-mm"
+            saveName = "My performance " + f.string(from: Date())
+        } else { saveName = RecordingStore().title(for: url) + " - edited" }
+        naming = true
+    }
+    private func save() {
+        guard !saveName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        stopPreview()
+        do {
+            let data = try performanceData()
+            let output = try RecordingStore().save(data, title: saveName)
+            // Delete only the temporary draft, never a previously saved recording.
+            if isDraft { try? RecordingStore().discardDraft() }
             dismiss()
             onSave(output)
         } catch { self.error = error.localizedDescription }
+    }
+    private func startPreview() {
+        stopPreview()
+        do {
+            let preview = FileManager.default.temporaryDirectory.appendingPathComponent("PianoMentor-preview-" + UUID().uuidString).appendingPathExtension("mid")
+            try performanceData().write(to: preview, options: [.withoutOverwriting])
+            previousTempo = midi.songTempo
+            midi.songTempo = 1
+            previewURL = preview
+            bar = 0
+            midi.playSong(preview, countIn: false)
+            if !midi.isPlaying {
+                self.error = midi.status
+                stopPreview()
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+    private func stopPreview() {
+        guard let preview = previewURL else { return }
+        previewURL = nil
+        midi.stopPlayback()
+        if let tempo = previousTempo { midi.songTempo = tempo }
+        previousTempo = nil
+        try? FileManager.default.removeItem(at: preview)
     }
     private func durationLabel(_ beats: Double) -> String {
         switch beats { case 0.25: return "1/16"; case 0.5: return "1/8"; case 1: return "1/4"; case 2: return "1/2"; default: return "1/1" }
@@ -242,20 +320,23 @@ struct RecordingEditorView: View {
         let inBar = d.notes(inMeasure: bar)
         return VStack(spacing: compact ? 4 : 9) {
             HStack {
-                Button { selectBar(bar - 1) } label: { Image(systemName: "chevron.left").frame(minWidth: 32, minHeight: 32) }.disabled(bar == 0)
+                Button { selectBar(bar - 1) } label: { Image(systemName: "chevron.left").frame(minWidth: 32, minHeight: 32) }.disabled(bar == 0 || previewing)
                 Text("Bar \(bar + 1) of \(d.measureCount)").font(.headline).monospacedDigit()
-                Button { selectBar(bar + 1) } label: { Image(systemName: "chevron.right").frame(minWidth: 32, minHeight: 32) }.disabled(bar + 1 >= d.measureCount)
+                Button { selectBar(bar + 1) } label: { Image(systemName: "chevron.right").frame(minWidth: 32, minHeight: 32) }.disabled(bar + 1 >= d.measureCount || previewing)
                 Spacer()
+                Button { if previewing { stopPreview() } else { startPreview() } } label: {
+                    Label(previewing ? "Stop" : "Replay", systemImage: previewing ? "stop.fill" : "play.fill")
+                }.tint(.blue)
                 Button { adding.toggle() } label: { Label(adding ? "Tap staff" : "Add note", systemImage: adding ? "plus.circle.fill" : "plus.circle") }
-                    .tint(adding ? .orange : .accentColor)
-                Button { undo() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }.disabled(undoStack.isEmpty)
+                    .tint(adding ? .orange : .accentColor).disabled(previewing)
+                Button { undo() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }.disabled(undoStack.isEmpty || previewing)
                 Menu {
                     Button("Clean this bar") { cleanup(all: false) }
                     Button("Clean entire recording") { cleanup(all: true) }
-                } label: { Label("Auto clean", systemImage: "wand.and.stars") }
+                } label: { Label("Auto clean", systemImage: "wand.and.stars") }.disabled(previewing)
             }.buttonStyle(.bordered).font(compact ? .caption : .subheadline)
             HStack {
-                Text(url.deletingPathExtension().lastPathComponent).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                Text(RecordingStore().title(for: url)).font(.caption).lineLimit(1).foregroundStyle(.secondary)
                 Text("\(d.notes.count) notes · \(d.sustainCount) pedal events").font(.caption2).foregroundStyle(.secondary)
                 Spacer()
                 Button("\(Int(d.bpm.rounded())) BPM · \(d.meter.rawValue)") { showRhythmSettings = true }
@@ -269,13 +350,16 @@ struct RecordingEditorView: View {
                         }.padding().presentationCompactAdaptation(.popover)
                     }
                 rhythmPicker().frame(maxWidth: 300)
-            }.font(.caption)
+            }.font(.caption).disabled(previewing)
             RecordingMeasureStaff(notes: inBar, selectedID: selectedID, bar: bar, secondsPerBeat: d.secondsPerBeat, meter: d.meter,
-                                  grid: grid, adding: adding, onSelect: { selectedID = $0 }, onAdd: { insert(pitch: $0, at: $1) })
+                                  grid: grid, adding: adding, previewBeat: previewing ? midi.scorePlayheadBeat : nil,
+                                  onSelect: { selectedID = $0 }, onAdd: { insert(pitch: $0, at: $1) })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .frame(minHeight: 130)
                 .layoutPriority(1)
-            if let n = selectedNote {
+            if previewing {
+                Text("Replaying your recording · tap Stop to continue editing").font(.caption).foregroundStyle(.secondary)
+            } else if let n = selectedNote {
                 VStack(spacing: 5) {
                     HStack {
                         Menu {
@@ -319,8 +403,9 @@ struct RecordingEditorView: View {
             else if !message.isEmpty { Text(message).font(.caption).foregroundStyle(.secondary) }
             else { Text(adding ? "Tap the staff or a piano key to insert a note." : "Tap a note; the keyboard changes its pitch. Auto clean aligns starts and holds to your grid.").font(.caption).foregroundStyle(.secondary) }
             KeyboardRangeBar()
-            KeyboardView(activeNotes: Set(selectedNote.map { [$0.pitch] } ?? []), onDown: { pitch, _ in selectPitch(pitch) },
-                         followNotes: Set(selectedNote.map { [$0.pitch] } ?? []))
+            KeyboardView(activeNotes: previewing ? midi.playbackNotes : Set(selectedNote.map { [$0.pitch] } ?? []),
+                         onDown: { pitch, _ in if !previewing { selectPitch(pitch) } },
+                         followNotes: previewing ? midi.playbackNotes : Set(selectedNote.map { [$0.pitch] } ?? []))
                 .frame(height: max(60, min(145, size.height * 0.20)))
         }.padding(compact ? 8 : 14)
     }
@@ -342,22 +427,65 @@ struct RecordingEditorView: View {
                         }
                     }
                 } else if !error.isEmpty {
-                    ContentUnavailableView("Cannot edit this recording", systemImage: "exclamationmark.triangle", description: Text(error))
+                    VStack(spacing: 14) {
+                        ContentUnavailableView("Cannot edit this recording", systemImage: "exclamationmark.triangle", description: Text(error))
+                        if loadedData != nil {
+                            Button(previewing ? "Stop" : "Replay original") { if previewing { stopPreview() } else { startPreview() } }
+                                .buttonStyle(.bordered)
+                        }
+                    }
                 } else { ProgressView("Opening recording…") }
             }
-            .navigationTitle("Edit recording")
+            .navigationTitle("Recording Studio")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Save edited copy") { save() }.disabled(draft == nil) }
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { close() } }
+                if isDraft {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(role: .destructive) { confirmingDiscard = true } label: { Label("Discard draft", systemImage: "trash") }
+                            .disabled(previewing)
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save As") { promptName() }.disabled(loadedData == nil)
+                }
             }
+            .alert("Save recording as", isPresented: $naming) {
+                TextField("Recording name", text: $saveName)
+                Button("Save") { save() }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("Save a named MIDI file in Music Library → My Recordings.") }
+            .confirmationDialog("Discard unsaved recording?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                Button("Discard draft", role: .destructive) { discard() }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("This deletes the temporary recording and its edits. Saved recordings are unchanged.") }
+            .alert(isDraft ? "Keep last valid draft?" : "Close without saving edits?", isPresented: $confirmingClose) {
+                Button("Keep editing", role: .cancel) {}
+                Button("Close without these edits", role: .destructive) { dismiss() }
+            } message: { Text(isDraft ? "The latest edits could not be saved. The previous valid draft remains recoverable." : "Your original saved recording remains unchanged.") }
             .task {
                 do {
-                    let parsed = try MIDIRecordingEdit(data: Data(contentsOf: url))
+                    let data = try Data(contentsOf: url)
+                    loadedData = data
+                    let parsed = try MIDIRecordingEdit(data: data)
                     draft = parsed
                     selectedID = parsed.notes(inMeasure: 0).first?.id
                 } catch { self.error = error.localizedDescription }
             }
+            .task(id: revision) {
+                guard revision > 0, isDraft else { return }
+                do {
+                    try await Task.sleep(nanoseconds: 300_000_000)
+                    if !Task.isCancelled { try persistWorkingDraft() }
+                } catch { /* Invalid/overlapping edits remain in memory; Close and Save validate explicitly. */ }
+            }
+            .onChange(of: midi.scorePlayheadBeat) { _, beat in
+                if previewing, let d = draft { bar = min(d.measureCount - 1, max(0, Int(beat / d.meter.quarterBeats))) }
+            }
+            .onChange(of: midi.isPlaying) { _, playing in
+                if !playing && previewURL != nil { stopPreview() }
+            }
+            .onDisappear { stopPreview() }
         }
     }
 }

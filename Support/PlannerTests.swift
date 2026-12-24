@@ -153,6 +153,43 @@ import AudioToolbox
             edit.notes.append(.init(pitch: 60, start: 0.2, duration: 0.2))
             do { _ = try edit.encode(); fatalError("Overlapping note accepted") } catch MIDIRecordingEdit.EditError.overlap {}
             do { _ = try MIDIRecordingEdit(data: Data([0,1,2])); fatalError("Invalid file accepted") } catch MIDIRecordingEdit.EditError.unsupported {}
+            // The recording studio must never mix an unsaved performance into the library.
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("recording-studio-test-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = RecordingStore(root: root)
+            try FileManager.default.createDirectory(at: store.regularLibrary, withIntermediateDirectories: true)
+            let legacy = store.regularLibrary.appendingPathComponent("MIDI recording earlier.mid")
+            let imported = store.regularLibrary.appendingPathComponent("Imported piece.mid")
+            try original.write(to: legacy)
+            try original.write(to: imported)
+            precondition(store.isSavedRecording(legacy) && !store.isSavedRecording(imported))
+            precondition(store.savedRecordings() == [legacy])
+            let captured = try store.capture(original)
+            precondition(store.hasDraft && store.isDraft(captured) && !store.isSavedRecording(captured))
+            precondition(store.savedRecordings() == [legacy])
+            do { _ = try store.capture(original); fatalError("Existing draft overwritten") } catch MIDIRecordingEdit.EditError.unsupported {}
+            let originalBytes = try Data(contentsOf: store.originalDraft)
+            precondition(originalBytes == original)
+            let editedBytes = try rough.encode()
+            try store.updateDraft(editedBytes)
+            let recovered = RecordingStore(root: root)
+            precondition(recovered.currentDraft == store.workingDraft)
+            let recoveredData = try Data(contentsOf: recovered.currentDraft)
+            precondition(recoveredData == editedBytes)
+            let firstSaved = try recovered.save(editedBytes, title: "Lukas's performance")
+            let secondSaved = try recovered.save(original, title: "Lukas's performance")
+            precondition(firstSaved != secondSaved && store.title(for: firstSaved) == "Lukas's performance")
+            precondition(store.isSavedRecording(firstSaved) && store.savedRecordings().count == 3)
+            let sanitized = try store.save(original, title: "../A/B")
+            precondition(sanitized.deletingLastPathComponent().standardizedFileURL.path == store.savedFolder.standardizedFileURL.path)
+            do { _ = try store.save(original, title: "  "); fatalError("Blank recording name accepted") } catch MIDIRecordingEdit.EditError.invalidNote {}
+            try store.discardDraft()
+            precondition(!store.hasDraft && !FileManager.default.fileExists(atPath: store.workingDraft.path))
+            let persistedEdit = try Data(contentsOf: firstSaved)
+            let oldRecording = try Data(contentsOf: legacy)
+            let oldImport = try Data(contentsOf: imported)
+            precondition(persistedEdit == editedBytes && oldRecording == original && oldImport == original)
+            precondition(store.savedRecordings().count == 4)
         } catch { fatalError("Recording editor regression: \(error)") }
         print("MIDI recording export and editing tests passed")
         print("Mechanical planner tests passed: short notes, repeated pitch, unison, fast repetition, sustain and tempo")

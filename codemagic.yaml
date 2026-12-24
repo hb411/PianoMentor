@@ -541,6 +541,16 @@ workflows:
               func forgetRecording(_ url: URL) {
                   if lastRecordingURL == url { lastRecordingURL = nil; recordingStatus = "" }
               }
+              func refreshRecordingDraftStatus() {
+                  guard !isRecordingInput else { return }
+                  if RecordingStore().hasDraft {
+                      lastRecordingURL = RecordingStore().currentDraft
+                      recordingStatus = "Unsaved recording — edit, replay, then Save As"
+                  } else if let lastRecordingURL, RecordingStore().isDraft(lastRecordingURL) {
+                      self.lastRecordingURL = nil
+                      recordingStatus = ""
+                  }
+              }
               func selectSource(_ endpoint: MIDIEndpointRef?) {
                   guard !isRecordingInput else { return }
                   selectedSource = endpoint
@@ -549,7 +559,7 @@ workflows:
                   lastNote = activeNotes.max()
               }
               func startInputRecording() {
-                  guard !isRecordingInput else { return }
+                  guard !isRecordingInput, !RecordingStore().hasDraft else { return }
                   stopPlayback()
                   recordingOrigin = nil
                   recordingEvents.removeAll()
@@ -565,17 +575,11 @@ workflows:
                       return
                   }
                   do {
-                      let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MIDI Library", isDirectory: true)
-                      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                      let formatter = DateFormatter()
-                      formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
-                      let title = "MIDI recording " + formatter.string(from: Date()) + " " + String(UUID().uuidString.prefix(6))
-                      let url = folder.appendingPathComponent(title).appendingPathExtension("mid")
                       let stopTime = AVAudioTime.seconds(forHostTime: mach_absolute_time())
                       let capturedLength = max(0, stopTime - (recordingOrigin ?? stopTime))
-                      try MIDIRecording.encode(recordingEvents, endTime: capturedLength).write(to: url, options: .atomic)
+                      let url = try RecordingStore().capture(MIDIRecording.encode(recordingEvents, endTime: capturedLength))
                       lastRecordingURL = url
-                      recordingStatus = "Saved: " + url.lastPathComponent
+                      recordingStatus = "Unsaved recording — edit, replay, then Save As"
                       recordingEvents.removeAll()
                       if let selectedSource, !sourceIDs.contains(selectedSource) { self.selectedSource = nil }
                   } catch {
@@ -2855,13 +2859,16 @@ workflows:
                   // Imported copies take precedence over identically named bundled scores.
                   var unique: [String: URL] = [:]
                   for song in bundled + imported { unique[song.lastPathComponent] = song }
-                  importedSongs = unique.values.sorted {
+                  // Retain legacy recording paths and playlist identities, but keep
+                  // them out of the regular browse view. New named recordings reside in My Recordings.
+                  let regular = unique.values.filter { !RecordingStore().isSavedRecording($0) }
+                  importedSongs = (regular + RecordingStore().savedRecordings()).sorted {
                       $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
                   }
                   refreshQuality()
                   // Seed only existing personal imports once, never auto-fill the test catalogue.
                   if !repertoireInitialized {
-                      saveRepertoire(Array(importedSongs.filter { classicalTrack($0) == nil }.prefix(5)).map(\.lastPathComponent))
+                      saveRepertoire(Array(musicSongs.filter { classicalTrack($0) == nil }.prefix(5)).map(\.lastPathComponent))
                       repertoireInitialized = true
                   }
               }
@@ -2917,7 +2924,7 @@ workflows:
                       syncFingerprints = result.fingerprints
                       syncMessage = result.message
                       if result.added > 0 || importedSongs.isEmpty { refreshSongs() }
-                      if nativeSelection == nil, page == .midi, selectedSong == nil, !midi.isPlaying, let song = importedSongs.first {
+                      if nativeSelection == nil, page == .midi, selectedSong == nil, !midi.isPlaying, let song = musicSongs.first {
                           selectedSong = song
                           midi.prepareSong(song)
                       }
@@ -2949,6 +2956,7 @@ workflows:
               }
               private func displaySongName(_ song: URL) -> String {
                   if let track = classicalTrack(song) { return track.composer + " · " + track.title }
+                  if RecordingStore().isSavedRecording(song) { return RecordingStore().title(for: song) }
                   return song.deletingPathExtension().lastPathComponent
               }
               @State private var librarySource = "all"
@@ -2959,19 +2967,24 @@ workflows:
               @State private var recordingToEdit: RecordingEditSelection?
               @State private var pendingRecordingEdit: URL?
               @State private var showRecordings = false
+              @State private var recordingsFromLibrary = false
+              @State private var recoverableDraft = RecordingStore().hasDraft
               @State private var pendingRecordingDelete: URL?
               @State private var confirmRecordingDelete = false
               @State private var recordingManagerError = ""
-              private func editableRecording(_ url: URL) -> Bool {
-                  url.lastPathComponent.hasPrefix("MIDI recording ") &&
-                  ["mid", "midi"].contains(url.pathExtension.lowercased()) &&
-                  url.deletingLastPathComponent().standardizedFileURL.path == musicFolder.standardizedFileURL.path
-              }
+              private func editableRecording(_ url: URL) -> Bool { RecordingStore().isSavedRecording(url) }
+              private var musicSongs: [URL] { importedSongs.filter { !editableRecording($0) } }
               private var recordings: [URL] {
-                  importedSongs.filter { editableRecording($0) }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+                  importedSongs.filter { editableRecording($0) }.sorted { a, b in
+                      displaySongName(a).localizedStandardCompare(displaySongName(b)) == .orderedAscending
+                  }
+              }
+              private var recordButtonTitle: String {
+                  midi.isRecordingInput ? "Stop recording" : recoverableDraft ? "Resume draft" : "Record"
               }
               private func beginRecordingEdit(_ url: URL) {
-                  guard editableRecording(url), !midi.isRecordingInput, nativeSelection == nil,
+                  guard (editableRecording(url) || RecordingStore().isDraft(url)),
+                        !midi.isRecordingInput, nativeSelection == nil,
                         FileManager.default.fileExists(atPath: url.path) else { return }
                   midi.stopPlayback()
                   if showRecordings {
@@ -2984,25 +2997,26 @@ workflows:
               private func toggleRecording() {
                   guard nativeSelection == nil else { return }
                   if midi.isRecordingInput {
-                      let previous = midi.lastRecordingURL
                       midi.saveInputRecording()
-                      refreshSongs()
-                      if !midi.isRecordingInput, let url = midi.lastRecordingURL, url != previous {
-                          beginRecordingEdit(url)
-                      }
+                      recoverableDraft = RecordingStore().hasDraft
+                      if !midi.isRecordingInput && recoverableDraft { beginRecordingEdit(RecordingStore().currentDraft) }
                   } else {
                       guard !midi.isPlaying, !midi.isGuiding else { return }
                       navigate(.freePlay)
                       settingsVisible = false
                       practiceVisible = false
                       sidebarVisible = false
-                      midi.startInputRecording()
+                      recoverableDraft = RecordingStore().hasDraft
+                      if recoverableDraft { beginRecordingEdit(RecordingStore().currentDraft) }
+                      else { midi.startInputRecording() }
                   }
               }
-              private func openRecordings() {
+              private func openRecordings(fromLibrary: Bool = false) {
                   guard nativeSelection == nil, !midi.isRecordingInput, !midi.isPlaying, !midi.isGuiding else { return }
                   refreshSongs()
+                  recoverableDraft = RecordingStore().hasDraft
                   recordingManagerError = ""
+                  recordingsFromLibrary = fromLibrary
                   showRecordings = true
               }
               private func deleteRecording(_ url: URL) {
@@ -3022,6 +3036,13 @@ workflows:
               private var recordingsManager: some View {
                   NavigationStack {
                       List {
+                          if recoverableDraft && !recordingsFromLibrary {
+                              Section("Unsaved work") {
+                                  Button { beginRecordingEdit(RecordingStore().currentDraft) } label: {
+                                      Label("Resume recording draft", systemImage: "square.and.pencil")
+                                  }
+                              }
+                          }
                           if !recordingManagerError.isEmpty {
                               Text(recordingManagerError).foregroundStyle(.red)
                           }
@@ -3030,10 +3051,16 @@ workflows:
                           } else {
                               ForEach(recordings, id: \.self) { url in
                                   HStack {
-                                      Button { beginRecordingEdit(url) } label: {
+                                      Button {
+                                          if recordingsFromLibrary {
+                                              showRecordings = false
+                                              page = .midi
+                                              openSong(url)
+                                          } else { beginRecordingEdit(url) }
+                                      } label: {
                                           VStack(alignment: .leading, spacing: 4) {
-                                              Text(url.deletingPathExtension().lastPathComponent).font(.subheadline)
-                                              Text("Open editable score").font(.caption).foregroundStyle(.secondary)
+                                              Text(displaySongName(url)).font(.subheadline)
+                                              Text(recordingsFromLibrary ? "Open player" : "Open editable score").font(.caption).foregroundStyle(.secondary)
                                           }
                                       }.buttonStyle(.plain)
                                       Spacer()
@@ -3057,7 +3084,7 @@ workflows:
                               pendingRecordingDelete = nil
                           }
                       } message: {
-                          Text("Delete \(pendingRecordingDelete?.deletingPathExtension().lastPathComponent ?? "this recording") permanently from the iPad? Other recordings and Yamaha songs are unchanged.")
+                          Text("Delete \(pendingRecordingDelete.map { displaySongName($0) } ?? "this recording") permanently from the iPad? Other recordings and Yamaha songs are unchanged.")
                       }
                   }
               }
@@ -3134,7 +3161,7 @@ workflows:
               @State private var showingBluetoothMIDI = false
               private var filteredSongs: [URL] {
                   let members = playlists[selectedPlaylist] ?? []
-                  let songs = selectedPlaylist.isEmpty ? importedSongs : members.compactMap { name in importedSongs.first { $0.lastPathComponent == name } }
+                  let songs = selectedPlaylist.isEmpty ? musicSongs : members.compactMap { name in musicSongs.first { $0.lastPathComponent == name } }
                   let matching = songs.filter { song in
                       let track = classicalTrack(song)
                       let sourceMatches = librarySource == "all" ||
@@ -3211,8 +3238,11 @@ workflows:
                   List {
                       Section {
                           Button { openLibraryBrowser() } label: {
-                              Label("Browse music library (\(importedSongs.count))", systemImage: "music.note.list")
+                              Label("Browse music library (\(musicSongs.count))", systemImage: "music.note.list")
                           }
+                          Button { openRecordings(fromLibrary: true) } label: {
+                              Label("My Recordings (\(recordings.count))", systemImage: "folder")
+                          }.disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
                           Button { browseNativeSongs() } label: {
                               Label("Browse Yamaha built-in songs", systemImage: "music.note.list")
                           }.disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
@@ -3360,7 +3390,7 @@ workflows:
                                   }
                               }.disabled(libraryBusy)
                           }
-                          Text("\(importedSongs.count) songs · offline library").font(.caption).foregroundStyle(.secondary)
+                          Text("\(musicSongs.count) music titles · \(recordings.count) saved recordings").font(.caption).foregroundStyle(.secondary)
                           if importBusy { ProgressView("Importing…") }
                           if !importMessage.isEmpty { Text(importMessage).font(.caption).foregroundStyle(.secondary) }
                           if !importError.isEmpty { Text(importError).font(.caption).foregroundStyle(.red) }
@@ -4086,7 +4116,7 @@ workflows:
                               }
                               Spacer()
                               Button { toggleRecording() } label: {
-                                  Label(midi.isRecordingInput ? "Stop recording" : "Record", systemImage: midi.isRecordingInput ? "stop.circle.fill" : "record.circle")
+                                  Label(recordButtonTitle, systemImage: midi.isRecordingInput ? "stop.circle.fill" : recoverableDraft ? "square.and.pencil" : "record.circle")
                               }.buttonStyle(.borderedProminent).tint(.red)
                                   .disabled(!midi.isRecordingInput && (midi.isPlaying || midi.isGuiding))
                               Button { openRecordings() } label: {
@@ -4246,7 +4276,7 @@ workflows:
                                   .disabled(midi.isPlaying)
                               Button { midi.refresh() } label: { Label("Refresh connection", systemImage: "arrow.clockwise") }
                               Button { toggleRecording() } label: {
-                                  Label(midi.isRecordingInput ? "Stop recording" : "Record in Free Play", systemImage: midi.isRecordingInput ? "stop.circle" : "record.circle")
+                                  Label(recordButtonTitle, systemImage: midi.isRecordingInput ? "stop.circle" : recoverableDraft ? "square.and.pencil" : "record.circle")
                               }
                               .disabled(!midi.isRecordingInput && (midi.isPlaying || midi.isGuiding))
                               if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
@@ -4360,7 +4390,7 @@ workflows:
                           refreshSongs()
                           synchronizeFolder()
                           if selectedSong.map({ importedSongs.contains($0) }) != true {
-                              selectedSong = currentRepertoire.first ?? importedSongs.first
+                              selectedSong = currentRepertoire.first ?? musicSongs.first
                           }
                           if let selectedSong, !midi.hasPreparedSong(selectedSong) { midi.prepareSong(selectedSong) }
                       }
@@ -4592,12 +4622,19 @@ workflows:
                   }) {
                       recordingsManager.presentationDetents([.large])
                   }
-                  .fullScreenCover(item: $recordingToEdit) { item in
-                      RecordingEditorView(url: item.url) { editedURL in
+                  .fullScreenCover(item: $recordingToEdit, onDismiss: {
+                      recoverableDraft = RecordingStore().hasDraft
+                      midi.refreshRecordingDraftStatus()
+                      refreshSongs()
+                  }) { item in
+                      RecordingEditorView(url: item.url) { _ in
+                          recoverableDraft = RecordingStore().hasDraft
                           refreshSongs()
-                          page = .midi
-                          openSong(editedURL)
-                      }
+                          page = .freePlay
+                          settingsVisible = false
+                          practiceVisible = false
+                          sidebarVisible = false
+                      }.environmentObject(midi)
                   }
                   .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
                   .tint([Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))])

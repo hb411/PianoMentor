@@ -300,3 +300,87 @@ struct MIDIRecordingEdit {
         return MIDIRecording.encode(normalized, endTime: endTime, tempoBPM: bpm, meter: meter)
     }
 }
+
+// Local persistence for the recording studio. Old captures remain in their
+// existing locations for backward compatibility; new named pieces are separate.
+struct RecordingStore {
+    let root: URL
+    init(root: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]) { self.root = root }
+    var regularLibrary: URL { root.appendingPathComponent("MIDI Library", isDirectory: true) }
+    var savedFolder: URL { root.appendingPathComponent("My Recordings", isDirectory: true) }
+    var draftFolder: URL { root.appendingPathComponent("Recording Drafts", isDirectory: true) }
+    var originalDraft: URL { draftFolder.appendingPathComponent("Current performance.mid") }
+    var workingDraft: URL { draftFolder.appendingPathComponent("Working copy.mid") }
+    var hasDraft: Bool {
+        FileManager.default.fileExists(atPath: originalDraft.path) ||
+        FileManager.default.fileExists(atPath: workingDraft.path)
+    }
+    var currentDraft: URL { FileManager.default.fileExists(atPath: workingDraft.path) ? workingDraft : originalDraft }
+
+    func isDraft(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        return path == originalDraft.standardizedFileURL.path || path == workingDraft.standardizedFileURL.path
+    }
+    func isSavedRecording(_ url: URL) -> Bool {
+        guard ["mid", "midi"].contains(url.pathExtension.lowercased()) else { return false }
+        let parent = url.deletingLastPathComponent().standardizedFileURL.path
+        return parent == savedFolder.standardizedFileURL.path ||
+            (parent == regularLibrary.standardizedFileURL.path && url.lastPathComponent.hasPrefix("MIDI recording "))
+    }
+    func savedRecordings() -> [URL] {
+        let fm = FileManager.default
+        return [savedFolder, regularLibrary].flatMap { folder in
+            ((try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])) ?? []).filter {
+                guard isSavedRecording($0), let values = try? $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+                return values.isRegularFile == true && values.isSymbolicLink != true
+            }
+        }
+    }
+    func title(for url: URL) -> String {
+        if isDraft(url) { return "Unsaved recording" }
+        let base = url.deletingPathExtension().lastPathComponent
+        if url.deletingLastPathComponent().standardizedFileURL.path == savedFolder.standardizedFileURL.path,
+           let suffix = base.range(of: " - rec-", options: .backwards),
+           base[suffix.upperBound...].count == 8 {
+            return String(base[..<suffix.lowerBound])
+        }
+        return base
+    }
+    private func writeNewFile(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".recording-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: temporary) }
+        try data.write(to: temporary, options: .atomic)
+        // Moving within the same directory publishes the complete file without overwriting.
+        try fm.moveItem(at: temporary, to: url)
+    }
+    func capture(_ data: Data) throws -> URL {
+        let fm = FileManager.default
+        guard !hasDraft else { throw MIDIRecordingEdit.EditError.unsupported }
+        try fm.createDirectory(at: draftFolder, withIntermediateDirectories: true)
+        // Do not replace an earlier recoverable performance.
+        try writeNewFile(data, to: originalDraft)
+        return originalDraft
+    }
+    func updateDraft(_ data: Data) throws {
+        guard hasDraft else { throw MIDIRecordingEdit.EditError.unsupported }
+        try data.write(to: workingDraft, options: .atomic)
+    }
+    func discardDraft() throws {
+        let fm = FileManager.default
+        // Remove the edited draft first; the original is recoverable if this fails.
+        for url in [workingDraft, originalDraft] where fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+    }
+    func save(_ data: Data, title: String) throws -> URL {
+        let safe = title.components(separatedBy: CharacterSet(charactersIn: "/\\:\n\r\t").union(.controlCharacters)).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = String(safe.prefix(90)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != ".", clean != ".." else { throw MIDIRecordingEdit.EditError.invalidNote }
+        let fm = FileManager.default
+        try fm.createDirectory(at: savedFolder, withIntermediateDirectories: true)
+        let name = clean + " - rec-" + String(UUID().uuidString.prefix(8))
+        let url = savedFolder.appendingPathComponent(name).appendingPathExtension("mid")
+        try writeNewFile(data, to: url)
+        return url
+    }
+}
