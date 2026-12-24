@@ -187,7 +187,14 @@ struct MIDIRecordingEdit {
         let tick = Double((60_000_000 / bpm).rounded()) / 500_000_000
         var lastEnd: [Int: (Double, Int)] = [:]
         var ordered = other
-        for n in notes.sorted(by: { $0.start == $1.start ? $0.attackOrder < $1.attackOrder : $0.start < $1.start }) {
+        // Stable ordering also covers multiple newly inserted notes with no original event order.
+        let sortedNotes = notes.enumerated().sorted { a, b in
+            if a.element.start != b.element.start { return a.element.start < b.element.start }
+            if a.element.attackOrder != b.element.attackOrder { return a.element.attackOrder < b.element.attackOrder }
+            return a.offset < b.offset
+        }
+        for item in sortedNotes {
+            let n = item.element
             guard (0...127).contains(n.pitch), (0...15).contains(n.channel),
                   (1...127).contains(n.velocity), (0...127).contains(n.releaseVelocity),
                   n.start.isFinite, n.start >= 0, n.duration.isFinite, n.duration >= 0,
@@ -195,11 +202,18 @@ struct MIDIRecordingEdit {
             let key = n.channel * 128 + n.pitch
             let startTick = (n.start / tick).rounded()
             let endTick = ((n.start + n.duration) / tick).rounded()
-            if let previous = lastEnd[key], startTick < previous.0 || (startTick == previous.0 && previous.1 >= n.attackOrder) { throw EditError.overlap }
-            lastEnd[key] = (endTick, n.releaseOrder)
+            var attackOrder = n.attackOrder
+            if let previous = lastEnd[key] {
+                guard startTick >= previous.0 else { throw EditError.overlap }
+                // A release and a following attack may legitimately share a tick.
+                // Keep the release first (the stable append order breaks equal-order ties).
+                if startTick == previous.0 { attackOrder = max(attackOrder, previous.1) }
+            }
+            let releaseOrder = endTick == startTick ? max(n.releaseOrder, attackOrder) : n.releaseOrder
+            lastEnd[key] = (endTick, releaseOrder)
             let pitch = UInt8(n.pitch), channel = UInt8(n.channel)
-            ordered.append((n.attackOrder, .init(seconds: n.start, status: 0x90 | channel, data1: pitch, data2: UInt8(n.velocity))))
-            ordered.append((n.releaseOrder, .init(seconds: n.start + n.duration, status: 0x80 | channel, data1: pitch, data2: UInt8(n.releaseVelocity))))
+            ordered.append((attackOrder, .init(seconds: n.start, status: 0x90 | channel, data1: pitch, data2: UInt8(n.velocity))))
+            ordered.append((releaseOrder, .init(seconds: n.start + n.duration, status: 0x80 | channel, data1: pitch, data2: UInt8(n.releaseVelocity))))
         }
         let events = ordered.enumerated().sorted {
             let a = ($0.element.1.seconds / tick).rounded(), b = ($1.element.1.seconds / tick).rounded()

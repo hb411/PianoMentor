@@ -208,8 +208,10 @@ struct ENSPIRELibraryView: View {
             if !midi.sourceActivity.isEmpty { Text(midi.sourceActivity).font(.caption) }
             Button("Refresh MIDI sources") { midi.refresh() }.disabled(sample != nil)
             DisclosureGroup("Record the Yamaha settings used for this test") {
-                Picker("Physical cable", selection: $route) {
-                    Text("USB").tag("USB"); Text("5-pin MIDI OUT").tag("DIN")
+                Picker("MIDI connection", selection: $route) {
+                    Text("USB").tag("USB")
+                    Text("5-pin MIDI OUT").tag("DIN")
+                    Text("5-pin MIDI via Bluetooth").tag("DIN Bluetooth")
                 }
                 Picker("MIDI OUT Port", selection: $outputPort) {
                     Text("Not checked").tag("Unknown"); Text("MIDI+USB").tag("MIDI+USB"); Text("USB").tag("USB"); Text("MIDI").tag("MIDI")
@@ -224,6 +226,8 @@ struct ENSPIRELibraryView: View {
                         Text("Not checked").tag("Unknown"); Text("On").tag("On"); Text("Off").tag("Off")
                     }
                 }
+                Text("Ensemble OFF in Yamaha playback means piano solo, not MIDI OFF. It is separate from the MIDI OUT setting Ensemble Out.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text("These labels do not change the piano. Set the actual values in Yamaha MIDI I/O. Restore Local ON after a Local OFF test.")
                     .font(.caption).foregroundStyle(.secondary)
             }.disabled(sample != nil)

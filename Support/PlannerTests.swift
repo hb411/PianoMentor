@@ -91,6 +91,23 @@ import AudioToolbox
             precondition(abs(slowerGrid.bpm - 90) < 0.01)
             precondition(abs(slowerGrid.notes[0].start - 0.125) < 0.002)
             precondition(abs(slowerGrid.controllerEvents[1].seconds - 0.8) < 0.002)
+            // Exact beat lengths can adjoin on the same pitch, including newly inserted notes.
+            var repeated = try MIDIRecordingEdit(data: original)
+            repeated.notes.removeAll()
+            repeated.notes.append(.init(pitch: 60, start: 0, duration: 0.25))
+            repeated.notes.append(.init(pitch: 60, start: 0.25, duration: 0.25))
+            let adjacent = try MIDIRecordingEdit(data: repeated.encode())
+            precondition(adjacent.notes.count == 2 && adjacent.notes.allSatisfy { $0.pitch == 60 })
+            close(adjacent.notes[0].duration, 0.25)
+            close(adjacent.notes[1].start, 0.25)
+            precondition(adjacent.controllerEvents == repeated.controllerEvents)
+            var attached = try MIDIRecordingEdit(data: original)
+            attached.notes.append(.init(pitch: 60, start: 0, duration: 0.125))
+            let nextOriginal = try MIDIRecordingEdit(data: attached.encode())
+            precondition(nextOriginal.notes.count == 3)
+            close(nextOriginal.notes[1].start, 0.125)
+            precondition(nextOriginal.notes[1].releaseVelocity == 32)
+            precondition(nextOriginal.controllerEvents == attached.controllerEvents)
             edit.notes.append(.init(pitch: 60, start: 0.2, duration: 0.2))
             do { _ = try edit.encode(); fatalError("Overlapping note accepted") } catch MIDIRecordingEdit.EditError.overlap {}
             do { _ = try MIDIRecordingEdit(data: Data([0,1,2])); fatalError("Invalid file accepted") } catch MIDIRecordingEdit.EditError.unsupported {}
