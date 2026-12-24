@@ -524,6 +524,23 @@ workflows:
               @Published private(set) var lastRecordingURL: URL?
               private var recordingOrigin: Double?
               private var recordingEvents: [MIDIRecording.Event] = []
+              private func appendRecordingEvents(_ events: [MIDIRecording.Event]) {
+                  guard isRecordingInput, let first = events.first else { return }
+                  if recordingOrigin == nil { recordingOrigin = first.seconds }
+                  let origin = recordingOrigin ?? first.seconds
+                  for event in events {
+                      recordingEvents.append(.init(seconds: max(0, event.seconds - origin), status: event.status, data1: event.data1, data2: event.data2))
+                  }
+                  recordingStatus = "Recording · \(recordingEvents.count) MIDI events"
+              }
+              private func recordLocalTouch(_ note: UInt8, velocity: UInt8) {
+                  guard isRecordingInput, touchUsesLocal else { return }
+                  appendRecordingEvents([.init(seconds: AVAudioTime.seconds(forHostTime: mach_absolute_time()),
+                      status: velocity == 0 ? 0x80 : 0x90, data1: note, data2: velocity)])
+              }
+              func forgetRecording(_ url: URL) {
+                  if lastRecordingURL == url { lastRecordingURL = nil; recordingStatus = "" }
+              }
               func selectSource(_ endpoint: MIDIEndpointRef?) {
                   guard !isRecordingInput else { return }
                   selectedSource = endpoint
@@ -790,14 +807,7 @@ workflows:
                       }
                       if !visualAttacks.isEmpty { self.enspireVisualHistory.record(visualAttacks) }
                       let selected = self.selectedSource == nil || self.selectedSource == source
-                      if selected && self.isRecordingInput && !capturedEvents.isEmpty {
-                          if self.recordingOrigin == nil { self.recordingOrigin = capturedEvents[0].seconds }
-                          let origin = self.recordingOrigin ?? capturedEvents[0].seconds
-                          for event in capturedEvents {
-                              self.recordingEvents.append(.init(seconds: max(0, event.seconds - origin), status: event.status, data1: event.data1, data2: event.data2))
-                          }
-                          self.recordingStatus = "Recording · \(self.recordingEvents.count) MIDI events"
-                      }
+                      if selected { self.appendRecordingEvents(capturedEvents) }
                       for (key, note, velocity, on) in receivedEvents {
                           guard self.connectedSources.contains(UInt32(key >> 16)) else { continue }
                           let channel = UInt8((key >> 8) & 0x0F)
@@ -945,11 +955,13 @@ workflows:
                       }
                   }
                   touchNotes.insert(note)
+                  recordLocalTouch(note, velocity: 85)
                   heldTouchNotes = Set(touchNotes.map(Int.init))
                   if touchUsesLocal { guideAttack(Int(note)) }
               }
               func touchOff(_ note: UInt8) {
                   guard touchNotes.remove(note) != nil else { return }
+                  recordLocalTouch(note, velocity: 0)
                   if touchUsesLocal { sampler.stopNote(note, onChannel: 0) }
                   else if let dest = touchDestination { send(status: 0x80, note: note, velocity: 0, to: dest) }
                   if touchNotes.isEmpty { touchDestination = nil }
@@ -2946,18 +2958,107 @@ workflows:
               @State private var showLibraryBrowser = false
               @State private var recordingToEdit: RecordingEditSelection?
               @State private var pendingRecordingEdit: URL?
+              @State private var showRecordings = false
+              @State private var pendingRecordingDelete: URL?
+              @State private var confirmRecordingDelete = false
+              @State private var recordingManagerError = ""
               private func editableRecording(_ url: URL) -> Bool {
                   url.lastPathComponent.hasPrefix("MIDI recording ") &&
+                  ["mid", "midi"].contains(url.pathExtension.lowercased()) &&
                   url.deletingLastPathComponent().standardizedFileURL.path == musicFolder.standardizedFileURL.path
               }
+              private var recordings: [URL] {
+                  importedSongs.filter { editableRecording($0) }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+              }
               private func beginRecordingEdit(_ url: URL) {
-                  guard editableRecording(url), !midi.isRecordingInput, nativeSelection == nil else { return }
+                  guard editableRecording(url), !midi.isRecordingInput, nativeSelection == nil,
+                        FileManager.default.fileExists(atPath: url.path) else { return }
                   midi.stopPlayback()
-                  if showLibraryBrowser {
+                  if showRecordings {
                       pendingRecordingEdit = url
-                      showLibraryBrowser = false
+                      showRecordings = false
                   } else {
                       recordingToEdit = RecordingEditSelection(url: url)
+                  }
+              }
+              private func toggleRecording() {
+                  guard nativeSelection == nil else { return }
+                  if midi.isRecordingInput {
+                      let previous = midi.lastRecordingURL
+                      midi.saveInputRecording()
+                      refreshSongs()
+                      if !midi.isRecordingInput, let url = midi.lastRecordingURL, url != previous {
+                          beginRecordingEdit(url)
+                      }
+                  } else {
+                      guard !midi.isPlaying, !midi.isGuiding else { return }
+                      navigate(.freePlay)
+                      settingsVisible = false
+                      practiceVisible = false
+                      sidebarVisible = false
+                      midi.startInputRecording()
+                  }
+              }
+              private func openRecordings() {
+                  guard nativeSelection == nil, !midi.isRecordingInput, !midi.isPlaying, !midi.isGuiding else { return }
+                  refreshSongs()
+                  recordingManagerError = ""
+                  showRecordings = true
+              }
+              private func deleteRecording(_ url: URL) {
+                  guard editableRecording(url), !midi.isRecordingInput, nativeSelection == nil else { return }
+                  do {
+                      try FileManager.default.removeItem(at: url)
+                      midi.forgetRecording(url)
+                      if selectedSong == url { midi.stopPlayback(); selectedSong = nil; showScorePlayer = false }
+                      let name = url.lastPathComponent
+                      saveRepertoire(repertoireNames.filter { $0 != name })
+                      if favoriteNames.contains(name) { toggleFavorite(url) }
+                      savePlaylists(playlists.mapValues { $0.filter { $0 != name } })
+                      refreshSongs()
+                      recordingManagerError = ""
+                  } catch { recordingManagerError = error.localizedDescription }
+              }
+              private var recordingsManager: some View {
+                  NavigationStack {
+                      List {
+                          if !recordingManagerError.isEmpty {
+                              Text(recordingManagerError).foregroundStyle(.red)
+                          }
+                          if recordings.isEmpty {
+                              ContentUnavailableView("No saved recordings", systemImage: "music.note", description: Text("Record a performance in Free Play."))
+                          } else {
+                              ForEach(recordings, id: \.self) { url in
+                                  HStack {
+                                      Button { beginRecordingEdit(url) } label: {
+                                          VStack(alignment: .leading, spacing: 4) {
+                                              Text(url.deletingPathExtension().lastPathComponent).font(.subheadline)
+                                              Text("Open editable score").font(.caption).foregroundStyle(.secondary)
+                                          }
+                                      }.buttonStyle(.plain)
+                                      Spacer()
+                                      ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }.buttonStyle(.borderless)
+                                      Button(role: .destructive) {
+                                          pendingRecordingDelete = url
+                                          confirmRecordingDelete = true
+                                      } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                                          .accessibilityLabel("Delete recording")
+                                  }
+                              }
+                          }
+                      }
+                      .navigationTitle("My Recordings")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showRecordings = false } } }
+                      .alert("Delete recording?", isPresented: $confirmRecordingDelete) {
+                          Button("Cancel", role: .cancel) { pendingRecordingDelete = nil }
+                          Button("Delete", role: .destructive) {
+                              if let url = pendingRecordingDelete { deleteRecording(url) }
+                              pendingRecordingDelete = nil
+                          }
+                      } message: {
+                          Text("Delete \(pendingRecordingDelete?.deletingPathExtension().lastPathComponent ?? "this recording") permanently from the iPad? Other recordings and Yamaha songs are unchanged.")
+                      }
                   }
               }
               @State private var showENSPIREMonitor = false
@@ -3199,16 +3300,6 @@ workflows:
                               Text("ENSPIRE Settings → Connection → MIDI I/O: select USB or MIDI+USB for MIDI OUT Port. Test Keyboard Out and Ensemble Out separately. Reset counters, play a physical key, then reset and play an internal song. Compare packets, non-realtime bytes and attacks for each source. Standard MIDI does not expose the song catalogue.")
                                   .font(.caption).foregroundStyle(.secondary)
                           }
-                          Button(midi.isRecordingInput ? "Save incoming performance" : "Record incoming performance") {
-                              if midi.isRecordingInput { midi.saveInputRecording(); refreshSongs() }
-                              else { midi.startInputRecording() }
-                          }
-                          if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
-                              if let url = midi.lastRecordingURL, !midi.isRecordingInput {
-                                  Button { beginRecordingEdit(url) } label: { Label("Edit last recording", systemImage: "slider.horizontal.3") }
-                              }
-                          Text("Play a song on your connected piano while recording. Only transmitted MIDI events can be captured.")
-                              .font(.caption).foregroundStyle(.secondary)
                           Toggle("Mechanical diagnostic: serialized song attacks", isOn: $midi.mechanicalDurationTest)
                               .disabled(midi.isPlaying || midi.localAudio)
                           Toggle("Mechanical diagnostic: fixed velocity 75", isOn: $midi.mechanicalVelocityTest)
@@ -3335,10 +3426,6 @@ workflows:
                                   Menu {
                                       if let track = classicalTrack(song) {
                                           Button { musicCredits = track } label: { Label("Music source and license", systemImage: "info.circle") }
-                                      }
-                                      if editableRecording(song) {
-                                          Button { beginRecordingEdit(song) } label: { Label("Edit recording", systemImage: "slider.horizontal.3") }
-                                              .disabled(midi.isRecordingInput)
                                       }
                                       ShareLink(item: song) { Label("Share original MIDI", systemImage: "square.and.arrow.up") }
                                       Button { beginPlaylist(for: song) } label: { Label("New playlist", systemImage: "plus") }
@@ -3998,9 +4085,19 @@ workflows:
                                       .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                               }
                               Spacer()
+                              Button { toggleRecording() } label: {
+                                  Label(midi.isRecordingInput ? "Stop recording" : "Record", systemImage: midi.isRecordingInput ? "stop.circle.fill" : "record.circle")
+                              }.buttonStyle(.borderedProminent).tint(.red)
+                                  .disabled(!midi.isRecordingInput && (midi.isPlaying || midi.isGuiding))
+                              Button { openRecordings() } label: {
+                                  Label("My Recordings", systemImage: "folder")
+                              }.buttonStyle(.bordered).disabled(midi.isRecordingInput || midi.isPlaying || midi.isGuiding)
                               Text(midi.status).font(.caption).lineLimit(1).minimumScaleFactor(0.75)
                                   .padding(.horizontal, 10).padding(.vertical, 4)
                                   .background(.thinMaterial).clipShape(Capsule())
+                          }
+                          if !midi.recordingStatus.isEmpty {
+                              Text(midi.recordingStatus).font(.caption).foregroundStyle(midi.isRecordingInput ? Color.red : Color.secondary).lineLimit(1)
                           }
                           VStack(spacing: 2) {
                               if let chord = chordName(shownNotes) {
@@ -4148,17 +4245,13 @@ workflows:
                               Button { showingBluetoothMIDI = true } label: { Label("Connect Bluetooth MIDI", systemImage: "wave.3.right") }
                                   .disabled(midi.isPlaying)
                               Button { midi.refresh() } label: { Label("Refresh connection", systemImage: "arrow.clockwise") }
-                              Button {
-                                  if midi.isRecordingInput { midi.saveInputRecording(); refreshSongs() }
-                                  else { midi.startInputRecording() }
-                              } label: {
-                                  Label(midi.isRecordingInput ? "Save MIDI recording" : "Record incoming MIDI", systemImage: midi.isRecordingInput ? "stop.circle" : "record.circle")
+                              Button { toggleRecording() } label: {
+                                  Label(midi.isRecordingInput ? "Stop recording" : "Record in Free Play", systemImage: midi.isRecordingInput ? "stop.circle" : "record.circle")
                               }
-                              .disabled(midi.isPlaying && !midi.isRecordingInput)
+                              .disabled(!midi.isRecordingInput && (midi.isPlaying || midi.isGuiding))
                               if !midi.recordingStatus.isEmpty { Text(midi.recordingStatus).font(.caption) }
-                              if let url = midi.lastRecordingURL, !midi.isRecordingInput {
-                                  Button { beginRecordingEdit(url) } label: { Label("Edit last recording", systemImage: "slider.horizontal.3") }
-                              }
+                              Button { openRecordings() } label: { Label("My Recordings", systemImage: "folder") }
+                                  .disabled(midi.isRecordingInput || midi.isPlaying || midi.isGuiding)
                           }
                           Section {
                               DisclosureGroup(isExpanded: $advancedMIDISettings) {
@@ -4235,6 +4328,8 @@ workflows:
               }
 
               private func navigate(_ target: WorkspacePage) {
+                  // A capture belongs to Free Play; stop it before entering another workspace.
+                  if midi.isRecordingInput && target != .freePlay && target != .settings { return }
                   if nativeSelection != nil {
                       if target == .midi { withAnimation { sidebarVisible = true } }
                       return
@@ -4295,7 +4390,8 @@ workflows:
                                       .frame(maxWidth: .infinity, minHeight: 34)
                               }
                               .buttonStyle(.bordered)
-                              .disabled(nativeSelection != nil && item != .midi)
+                              .disabled((nativeSelection != nil && item != .midi) ||
+                                  (midi.isRecordingInput && item != .freePlay && item != .settings))
                               .tint((settingsVisible ? item == .settings : (practiceVisible ? item == .practice : page == item)) ? Color.accentColor : Color.secondary)
                           }
                       }.padding(8)
@@ -4485,20 +4581,23 @@ workflows:
                           importError = error.localizedDescription
                       }
                   }
-                  .sheet(isPresented: $showLibraryBrowser, onDismiss: {
+                  .sheet(isPresented: $showLibraryBrowser) {
+                      musicLibraryBrowser.presentationDetents([.large])
+                  }
+                  .sheet(isPresented: $showRecordings, onDismiss: {
                       if let url = pendingRecordingEdit {
                           pendingRecordingEdit = nil
                           recordingToEdit = RecordingEditSelection(url: url)
                       }
                   }) {
-                      musicLibraryBrowser.presentationDetents([.large])
+                      recordingsManager.presentationDetents([.large])
                   }
-                  .sheet(item: $recordingToEdit) { item in
+                  .fullScreenCover(item: $recordingToEdit) { item in
                       RecordingEditorView(url: item.url) { editedURL in
                           refreshSongs()
                           page = .midi
                           openSong(editedURL)
-                      }.presentationDetents([.large])
+                      }
                   }
                   .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
                   .tint([Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))])
@@ -5806,4 +5905,3 @@ workflows:
         auth: integration
         submit_to_testflight: true
         submit_to_app_store: false
-

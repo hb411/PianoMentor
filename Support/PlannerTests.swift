@@ -108,6 +108,48 @@ import AudioToolbox
             close(nextOriginal.notes[1].start, 0.125)
             precondition(nextOriginal.notes[1].releaseVelocity == 32)
             precondition(nextOriginal.controllerEvents == attached.controllerEvents)
+            // Bar projection and optional cleanup preserve recorded pitches, velocities and pedal events.
+            let roughData = MIDIRecording.encode([
+                .init(seconds: 0.0, status: 0xB0, data1: 64, data2: 90),
+                .init(seconds: 0.14, status: 0x90, data1: 60, data2: 72),
+                .init(seconds: 0.27, status: 0x80, data1: 60, data2: 20),
+                .init(seconds: 1.91, status: 0x90, data1: 64, data2: 65),
+                .init(seconds: 2.12, status: 0x80, data1: 64, data2: 0),
+                .init(seconds: 2.18, status: 0x90, data1: 67, data2: 88),
+                .init(seconds: 2.42, status: 0x80, data1: 67, data2: 0),
+                .init(seconds: 2.5, status: 0xB0, data1: 64, data2: 0)
+            ], endTime: 3)
+            var rough = try MIDIRecordingEdit(data: roughData)
+            precondition(rough.measureCount == 2 && rough.notes(inMeasure: 0).count == 2 && rough.notes(inMeasure: 1).count == 2)
+            let savedControllers = rough.controllerEvents
+            let lastStart = rough.notes[2].start
+            let cleanedBar = try rough.clean(grid: 0.25, measure: 0)
+            precondition(cleanedBar.changed == 2 && cleanedBar.skipped == 0)
+            close(rough.notes[0].start, 0.125)
+            close(rough.notes[0].duration, 0.125)
+            close(rough.notes[2].start, lastStart)
+            let cleanedAll = try rough.clean(grid: 0.25)
+            precondition(cleanedAll.changed == 1 && cleanedAll.skipped == 0)
+            let cleanedFile = try MIDIRecordingEdit(data: rough.encode())
+            precondition(cleanedFile.notes.map { $0.pitch } == [60,64,67])
+            precondition(cleanedFile.notes.map { $0.velocity } == [72,65,88])
+            precondition(cleanedFile.controllerEvents == savedControllers)
+            rough.meter = .threeFour
+            let triple = try MIDIRecordingEdit(data: rough.encode())
+            precondition(triple.meter == .threeFour && triple.measureCount == 2)
+            close(triple.notes[0].start, rough.notes[0].start)
+            precondition(triple.controllerEvents == savedControllers)
+            rough.meter = .sixEight
+            let compound = try MIDIRecordingEdit(data: rough.encode())
+            precondition(compound.meter == .sixEight && compound.measureCount == 2)
+            var tight = try MIDIRecordingEdit(data: original)
+            tight.notes.removeAll()
+            tight.notes.append(.init(pitch: 60, start: 0.01, duration: 0.04))
+            tight.notes.append(.init(pitch: 60, start: 0.06, duration: 0.04))
+            let tightResult = try tight.clean(grid: 0.5)
+            precondition(tightResult.skipped == 2 && tightResult.changed == 0)
+            let tightRoundTrip = try MIDIRecordingEdit(data: tight.encode())
+            precondition(tightRoundTrip.notes.count == 2)
             edit.notes.append(.init(pitch: 60, start: 0.2, duration: 0.2))
             do { _ = try edit.encode(); fatalError("Overlapping note accepted") } catch MIDIRecordingEdit.EditError.overlap {}
             do { _ = try MIDIRecordingEdit(data: Data([0,1,2])); fatalError("Invalid file accepted") } catch MIDIRecordingEdit.EditError.unsupported {}

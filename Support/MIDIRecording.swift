@@ -9,7 +9,15 @@ struct MIDIRecording {
         let data1: UInt8
         let data2: UInt8
     }
-    static func encode(_ events: [Event], endTime: Double? = nil, tempoBPM: Double = 120) -> Data {
+    enum Meter: String, CaseIterable, Hashable {
+        case twoFour = "2/4", threeFour = "3/4", fourFour = "4/4", sixEight = "6/8"
+        var numerator: Int {
+            switch self { case .twoFour: return 2; case .threeFour: return 3; case .fourFour: return 4; case .sixEight: return 6 }
+        }
+        var denominatorPower: Int { self == .sixEight ? 3 : 2 }
+        var quarterBeats: Double { Double(numerator) * 4 / Double(1 << denominatorPower) }
+    }
+    static func encode(_ events: [Event], endTime: Double? = nil, tempoBPM: Double = 120, meter: Meter = .fourFour) -> Data {
         func big(_ value: UInt32) -> [UInt8] {
             [UInt8(truncatingIfNeeded: value >> 24), UInt8(truncatingIfNeeded: value >> 16), UInt8(truncatingIfNeeded: value >> 8), UInt8(truncatingIfNeeded: value)]
         }
@@ -27,6 +35,9 @@ struct MIDIRecording {
         let tempo = UInt32((60_000_000 / bpm).rounded())
         let ticksPerSecond = 500_000_000 / Double(tempo)
         var track: [UInt8] = [0, 0xFF, 0x51, 0x03, UInt8(truncatingIfNeeded: tempo >> 16), UInt8(truncatingIfNeeded: tempo >> 8), UInt8(truncatingIfNeeded: tempo)]
+        if meter != .fourFour {
+            track += [0, 0xFF, 0x58, 4, UInt8(meter.numerator), UInt8(meter.denominatorPower), meter == .sixEight ? 36 : 24, 8]
+        }
         var previous: UInt32 = 0
         var held: Set<UInt16> = []
         var pedalChannels: Set<UInt8> = []
@@ -105,7 +116,59 @@ struct MIDIRecordingEdit {
     private var other: [(Int, MIDIRecording.Event)] = []
     private(set) var endTime: Double = 0
     var bpm: Double = 120
+    var meter: MIDIRecording.Meter = .fourFour
     var secondsPerBeat: Double { 60 / bpm }
+    var secondsPerMeasure: Double { meter.quarterBeats * secondsPerBeat }
+    var measureCount: Int {
+        let last = notes.map { max($0.start + $0.duration, $0.start + 0.000001) }.max() ?? 0
+        return max(1, Int(ceil(last / secondsPerMeasure - 0.000000001)))
+    }
+    func measureIndex(at seconds: Double) -> Int { max(0, Int(floor(seconds / secondsPerMeasure + 0.000000001))) }
+    func notes(inMeasure index: Int) -> [Note] {
+        let start = Double(index) * secondsPerMeasure
+        let end = start + secondsPerMeasure
+        return notes.filter { $0.start < end - 0.000000001 && ($0.start >= start - 0.000000001 || $0.start + $0.duration > start + 0.000000001) }
+    }
+    struct CleanupResult {
+        let changed: Int
+        let skipped: Int
+    }
+    // Snap only existing attacks and lengths to the chosen grid. Preserve pitches,
+    // velocity, all original non-note events and the original file. Never merge
+    // repeated notes or move an attack out of its original bar.
+    mutating func clean(grid: Double, measure: Int? = nil) throws -> CleanupResult {
+        guard grid.isFinite, grid > 0, grid <= meter.quarterBeats else { throw EditError.invalidNote }
+        let unit = grid * secondsPerBeat
+        let epsilon = 0.000000001
+        var proposed = self
+        var changed = 0, skipped = 0
+        for i in notes.indices.sorted(by: { notes[$0].start < notes[$1].start }) {
+            let original = notes[i]
+            let bar = measureIndex(at: original.start)
+            if let measure, bar != measure { continue }
+            let barStart = Double(bar) * secondsPerMeasure
+            let lastSlot = max(0, floor((secondsPerMeasure - epsilon) / unit))
+            let slot = min(lastSlot, max(0, ((original.start - barStart) / unit).rounded()))
+            let start = barStart + slot * unit
+            let duration = max(unit, (original.duration / unit).rounded() * unit)
+            let end = start + duration
+            let overlaps = proposed.notes.indices.contains { j in
+                guard j != i else { return false }
+                let other = proposed.notes[j]
+                return other.pitch == original.pitch && other.channel == original.channel &&
+                    start < other.start + other.duration - epsilon && end > other.start + epsilon
+            }
+            if overlaps { skipped += 1; continue }
+            if abs(start - original.start) > epsilon || abs(duration - original.duration) > epsilon {
+                proposed.notes[i].start = start
+                proposed.notes[i].duration = duration
+                changed += 1
+            }
+        }
+        _ = try proposed.encode() // Validate rounded MIDI ticks before updating the editable draft.
+        self = proposed
+        return CleanupResult(changed: changed, skipped: skipped)
+    }
     var controllerEvents: [MIDIRecording.Event] { other.map { $0.1 } }
     var sustainCount: Int { other.filter { $0.1.status & 0xF0 == 0xB0 && $0.1.data1 == 64 }.count }
 
@@ -136,6 +199,15 @@ struct MIDIRecordingEdit {
         guard (200_000...2_000_000).contains(tempo) else { throw EditError.unsupported }
         bpm = 60_000_000 / Double(tempo)
         let secondsPerTick = Double(tempo) / 500_000_000
+        // New edited copies may carry a single meter event immediately after tempo.
+        // Old PianoMentor recordings have no meter event and default to 4/4.
+        if index + 8 <= bytes.count, Array(bytes[index..<(index + 4)]) == [0, 0xFF, 0x58, 4] {
+            index += 4
+            let numerator = Int(try byte()), denominatorPower = Int(try byte())
+            _ = try byte(); _ = try byte()
+            guard let found = MIDIRecording.Meter.allCases.first(where: { $0.numerator == numerator && $0.denominatorPower == denominatorPower }) else { throw EditError.unsupported }
+            meter = found
+        }
         var tick = 0
         var order = 0
         var held: [Int: Note] = [:]
@@ -225,6 +297,6 @@ struct MIDIRecordingEdit {
         let normalized = events.map {
             MIDIRecording.Event(seconds: ($0.seconds / tick).rounded() * tick, status: $0.status, data1: $0.data1, data2: $0.data2)
         }
-        return MIDIRecording.encode(normalized, endTime: endTime, tempoBPM: bpm)
+        return MIDIRecording.encode(normalized, endTime: endTime, tempoBPM: bpm, meter: meter)
     }
 }
