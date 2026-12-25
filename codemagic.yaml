@@ -24,7 +24,7 @@ workflows:
         script: |
           set -e
           mkdir -p PianoMentor
-          cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/RecordingEditorView.swift Support/LibraryNavigation.swift PianoMentor/
+          cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/RecordingEditorView.swift Support/LibraryNavigation.swift Support/DigitalPianoVoice.swift Support/MIDIInstrumentIdentity.swift PianoMentor/
           cp Support/ENSPIRECatalog.swift Support/ENSPIRELibraryView.swift Support/ENSPIREPlayerView.swift Support/QuickTourView.swift PianoMentor/
           python3 - <<'PY'
           import plistlib
@@ -588,7 +588,13 @@ workflows:
                   }
               }
               @Published var destinations: [String] = []
+              struct ConnectedInstrument: Identifiable, Equatable {
+                  let id: String
+                  let reportedName: String
+              }
               @Published private(set) var instrumentNames: [String] = []
+              @Published private(set) var instruments: [ConnectedInstrument] = []
+              @Published private(set) var instrumentKeys: [MIDIEndpointRef: String] = [:]
               @Published var status = "Looking for MIDI…"
 
               private var client = MIDIClientRef()
@@ -654,11 +660,27 @@ workflows:
                   }
                   let outputEndpoints = (0..<MIDIGetNumberOfDestinations()).map { MIDIGetDestination($0) }
                   let d = outputEndpoints.map { name($0) }
-                  let identified = (Array(currentSources) + outputEndpoints).map { instrumentName($0) }
-                  let uniqueNames = Array(Set(identified)).sorted()
+                  var identified: [String: ConnectedInstrument] = [:]
+                  var keys: [MIDIEndpointRef: String] = [:]
+                  for endpoint in Array(currentSources).sorted() + outputEndpoints {
+                      let key = instrumentKey(endpoint)
+                      let reported = instrumentName(endpoint)
+                      keys[endpoint] = key
+                      if let existing = identified[key], !MIDIInstrumentIdentity.isGeneric(existing.reportedName) { continue }
+                      identified[key] = ConnectedInstrument(id: key, reportedName: reported)
+                  }
+                  let connections = identified.values.sorted {
+                      if $0.reportedName == $1.reportedName { return $0.id < $1.id }
+                      return $0.reportedName.localizedStandardCompare($1.reportedName) == .orderedAscending
+                  }
+                  let uniqueNames = Array(Set(connections.map(\.reportedName))).sorted()
                   DispatchQueue.main.async {
                       self.sources = s; self.destinations = d
-                      self.instrumentNames = uniqueNames
+                      if self.instrumentNames != uniqueNames { self.instrumentNames = uniqueNames }
+                      if self.instruments != connections { self.instruments = connections }
+                      if self.instrumentKeys != keys { self.instrumentKeys = keys }
+                      let connectedKeys = Set(keys.values)
+                      self.voiceTrackers = self.voiceTrackers.filter { connectedKeys.contains($0.key) }
                       let updatedSourceIDs = (0..<MIDIGetNumberOfSources()).map { MIDIGetSource($0) }
                       if self.sourceIDs != updatedSourceIDs { self.enspireDiagnosticsGeneration += 1 }
                       self.sourceIDs = updatedSourceIDs
@@ -683,6 +705,7 @@ workflows:
                       }
                       if lostSelection { self.selectedDestination = nil }
                       self.updateOutputProfile()
+                      self.updateFollowedVoiceLabel()
                       if self.destinationIDs.isEmpty && !self.localAudio {
                           self.localAudio = true
                           self.automaticLocalFallback = true
@@ -700,8 +723,23 @@ workflows:
                   return value?.takeRetainedValue() as String? ?? "MIDI Device"
               }
 
+              private func instrumentKey(_ endpoint: MIDIEndpointRef) -> String {
+                  func unique(_ object: MIDIObjectRef) -> Int32? {
+                      var value: Int32 = 0
+                      guard MIDIObjectGetIntegerProperty(object, kMIDIPropertyUniqueID, &value) == noErr, value != 0 else { return nil }
+                      return value
+                  }
+                  var entity = MIDIEntityRef()
+                  var device = MIDIDeviceRef()
+                  if MIDIEndpointGetEntity(endpoint, &entity) == noErr, entity != 0 {
+                      if MIDIEntityGetDevice(entity, &device) == noErr, device != 0, let id = unique(device) { return "device:" + String(id) }
+                      if let id = unique(entity) { return "entity:" + String(id) }
+                  }
+                  if let id = unique(endpoint) { return "endpoint:" + String(id) }
+                  return "session:" + String(endpoint)
+              }
               // A generic MIDI interface may not know the attached legacy DIN instrument.
-              // Use CoreMIDI device metadata when available, otherwise keep the endpoint label.
+              // Use the most specific actual model metadata, never a guess.
               private func instrumentName(_ endpoint: MIDIEndpointRef) -> String {
                   func property(_ object: MIDIObjectRef, _ key: CFString) -> String? {
                       var value: Unmanaged<CFString>?
@@ -714,12 +752,20 @@ workflows:
                   var device = MIDIDeviceRef()
                   if MIDIEndpointGetEntity(endpoint, &entity) == noErr, entity != 0,
                      MIDIEntityGetDevice(entity, &device) == noErr, device != 0 {
-                      let model = property(device, kMIDIPropertyModel) ?? property(device, kMIDIPropertyName)
-                      let maker = property(device, kMIDIPropertyManufacturer)
+                      let model = MIDIInstrumentIdentity.preferredModel([
+                          property(device, kMIDIPropertyModel), property(endpoint, kMIDIPropertyModel),
+                          property(device, kMIDIPropertyName), property(entity, kMIDIPropertyModel),
+                          property(endpoint, kMIDIPropertyDisplayName)
+                      ])
+                      let maker = property(device, kMIDIPropertyManufacturer) ?? property(endpoint, kMIDIPropertyManufacturer)
                       if let model {
                           if let maker, !model.localizedCaseInsensitiveContains(maker) { return maker + " " + model }
                           return model
                       }
+                  }
+                  if let model = property(endpoint, kMIDIPropertyModel) {
+                      if let maker = property(endpoint, kMIDIPropertyManufacturer), !model.localizedCaseInsensitiveContains(maker) { return maker + " " + model }
+                      return model
                   }
                   return name(endpoint)
               }
@@ -812,6 +858,7 @@ workflows:
                       if !visualAttacks.isEmpty { self.enspireVisualHistory.record(visualAttacks) }
                       let selected = self.selectedSource == nil || self.selectedSource == source
                       if selected { self.appendRecordingEvents(capturedEvents) }
+                      if !capturedEvents.isEmpty { self.observeDigitalVoice(capturedEvents, source: source) }
                       for (key, note, velocity, on) in receivedEvents {
                           guard self.connectedSources.contains(UInt32(key >> 16)) else { continue }
                           let channel = UInt8((key >> 8) & 0x0F)
@@ -867,6 +914,48 @@ workflows:
                   var legacy: Bool = false
                   var sustain: Bool = true
                   var assisted: Bool = false
+                  var digitalVoiceMode: DigitalPianoVoice.Mode? = nil
+              }
+              @Published private(set) var digitalVoiceMode: DigitalPianoVoice.Mode = .followKeyboard { didSet { saveOutputProfile() } }
+              @Published private(set) var followedVoiceLabel = "No keyboard voice received · grand piano until selected"
+              private var voiceTrackers: [String: DigitalPianoVoice.Tracker] = [:]
+              private var digitalVoiceChannels: Set<UInt8> = []
+              private var lastAppliedDigitalVoice: DigitalPianoVoice.Voice?
+              func selectDigitalVoiceMode(_ mode: DigitalPianoVoice.Mode) {
+                  guard !isGuiding, !isRecordingInput, mode != digitalVoiceMode else { return }
+                  digitalVoiceMode = mode
+                  lastAppliedDigitalVoice = nil
+                  if isPlaying, !playbackUsesLocal, let dest = playbackDestination {
+                      prepareDigitalVoice(channels: digitalVoiceChannels, to: dest)
+                  }
+              }
+              private func followedVoice(for dest: MIDIEndpointRef) -> DigitalPianoVoice.Voice? {
+                  guard let key = instrumentKeys[dest] else { return nil }
+                  return voiceTrackers[key]?.selected
+              }
+              private func updateFollowedVoiceLabel() {
+                  let voice = (selectedDestination ?? destinationIDs.first).flatMap { followedVoice(for: $0) }
+                  let label = voice?.label ?? "No keyboard voice received · grand piano until selected"
+                  if followedVoiceLabel != label { followedVoiceLabel = label }
+              }
+              private func observeDigitalVoice(_ events: [MIDIRecording.Event], source: MIDIEndpointRef) {
+                  guard let key = instrumentKeys[source] else { return }
+                  let commands = events.filter { event in
+                      let command = event.status & 0xF0
+                      return command == 0xC0 || (command == 0xB0 && (event.data1 == 0 || event.data1 == 32))
+                  }
+                  guard !commands.isEmpty else { return }
+                  var tracker = voiceTrackers[key] ?? DigitalPianoVoice.Tracker()
+                  let previous = tracker.selected
+                  for event in commands { tracker.receive(status: event.status, data1: event.data1, data2: event.data2) }
+                  voiceTrackers[key] = tracker
+                  guard let dest = selectedDestination ?? destinationIDs.first, instrumentKeys[dest] == key else { return }
+                  updateFollowedVoiceLabel()
+                  guard tracker.selected != previous, digitalVoiceMode == .followKeyboard, !mechanicalChannelMode,
+                        isPlaying, !playbackUsesLocal, playbackDestination == dest else { return }
+                  // A repeated echo of the same bank/program is ignored by the
+                  // tracker and by lastAppliedDigitalVoice. Note scheduling is unchanged.
+                  prepareDigitalVoice(channels: digitalVoiceChannels, to: dest)
               }
               private var activeOutputProfileKey: String?
               private var applyingOutputProfile = false
@@ -882,7 +971,8 @@ workflows:
                   guard !applyingOutputProfile, let key = activeOutputProfileKey else { return }
                   let profile = OutputProfile(acoustic: mechanicalChannelMode, recovery: mechanicalMinimumHold,
                       hold: mechanicalHoldSeconds, release: mechanicalReleaseSeconds, attackFloor: mechanicalAttackFloor,
-                      legacy: mechanicalLegacyPackets, sustain: mechanicalSustain, assisted: assistedSustain)
+                      legacy: mechanicalLegacyPackets, sustain: mechanicalSustain, assisted: assistedSustain,
+                      digitalVoiceMode: digitalVoiceMode)
                   if let data = try? JSONEncoder().encode(profile) { UserDefaults.standard.set(data, forKey: key) }
               }
               private func updateOutputProfile() {
@@ -906,6 +996,9 @@ workflows:
                   mechanicalLegacyPackets = profile.legacy
                   mechanicalSustain = profile.sustain
                   assistedSustain = profile.assisted
+                  digitalVoiceMode = profile.digitalVoiceMode ?? .followKeyboard
+                  lastAppliedDigitalVoice = nil
+                  updateFollowedVoiceLabel()
                   mechanicalVelocityTest = false
                   mechanicalDurationTest = false
                   applyingOutputProfile = false
@@ -1558,6 +1651,13 @@ workflows:
                       playbackDestination = dest
                       if flatten {
                           self.send(status: 0xB0, note: 64, velocity: 0, to: dest)
+                      } else {
+                          let channels = Set(timeline.filter { $0.3 & 0xF0 == 0x90 }.map { $0.3 & 0x0F })
+                          lastAppliedDigitalVoice = nil
+                          prepareDigitalVoice(channels: channels, to: dest)
+                          if let voice = digitalVoiceMode.voice(followed: followedVoice(for: dest)) {
+                              songDiagnostics += " · MIDI voice: " + voice.label
+                          }
                       }
                   }
                   let generation = playbackGeneration
@@ -1796,6 +1896,8 @@ workflows:
               @Published var lastPlaybackNotes: Set<Int> = []
 
               func stopPlayback() {
+                  digitalVoiceChannels = []
+                  lastAppliedDigitalVoice = nil
                   practiceClick.stop()
                   countInRemaining = 0
                   resetGuide()
@@ -1901,6 +2003,10 @@ workflows:
                   outputLastPublish = 0
                   outputDiagnostics = ""
                   songDiagnostics = (local ? "Local test · velocity 75" : "Test · channel 1 · velocity 75 · destination: " + name(dest)) + String(format: " · hold %.0f ms · gap %.0f ms", duration * 1000, gap * 1000)
+                  if !local {
+                      lastAppliedDigitalVoice = nil
+                      prepareDigitalVoice(channels: [0], to: dest)
+                  }
                   func advance(_ index: Int) {
                       guard generation == self.playbackGeneration else { return }
                       guard index < steps.count else { self.stopPlayback(); return }
@@ -1954,6 +2060,17 @@ workflows:
                   advance(0)
               }
 
+              private func prepareDigitalVoice(channels: Set<UInt8>, to dest: MIDIEndpointRef) {
+                  // Never change a Disklavier's voice settings or its established mechanical output.
+                  guard !mechanicalChannelMode, destinationIDs.contains(dest) else { return }
+                  digitalVoiceChannels = channels
+                  guard !channels.isEmpty, let voice = digitalVoiceMode.voice(followed: followedVoice(for: dest)),
+                        voice != lastAppliedDigitalVoice else { return }
+                  lastAppliedDigitalVoice = voice
+                  for message in DigitalPianoVoice.setup(channels: channels, voice: voice) {
+                      send(status: message.status, note: message.data1, velocity: message.data2, to: dest)
+                  }
+              }
               private func send(status: UInt8, note: UInt8, velocity: UInt8, to dest: MIDIEndpointRef) {
                   var list = MIDIEventList()
                   let packet = MIDIEventListInit(&list, ._1_0)
@@ -1965,7 +2082,7 @@ workflows:
                   if mechanicalLegacyPackets {
                       var legacy = MIDIPacketList()
                       let first = MIDIPacketListInit(&legacy)
-                      let bytes = [status, note, velocity]
+                      let bytes = DigitalPianoVoice.wireBytes(status: status, data1: note, data2: velocity)
                       let added = bytes.withUnsafeBufferPointer { buffer in
                           MIDIPacketListAdd(&legacy, MemoryLayout<MIDIPacketList>.size, first, 0, buffer.count, buffer.baseAddress!)
                       }
@@ -3345,7 +3462,7 @@ workflows:
                               Label("Browse Yamaha built-in songs", systemImage: "music.note.list")
                           }.disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
                           Button { browseNativeForPlayer = false; showENSPIREMonitor = true } label: {
-                              Label("Disklavier live monitor", systemImage: "pianokeys")
+                              Label("Disklavier live monitor (ENSPIRE)", systemImage: "pianokeys")
                           }.disabled(midi.isPlaying || midi.isGuiding || midi.isRecordingInput)
                       }
                       Section("Playback settings") {
@@ -3418,7 +3535,7 @@ workflows:
                               Picker("Input source", selection: Binding(get: { midi.selectedSource }, set: { midi.selectSource($0) })) {
                                   Text("All connected sources").tag(Optional<MIDIEndpointRef>.none)
                                   ForEach(Array(midi.sourceIDs.enumerated()), id: \.element) { index, endpoint in
-                                      Text(index < midi.sources.count ? midi.sources[index] : "MIDI source").tag(Optional(endpoint))
+                                      Text(displayEndpoint(endpoint, fallback: index < midi.sources.count ? midi.sources[index] : "MIDI source")).tag(Optional(endpoint))
                                   }
                               }.disabled(midi.isRecordingInput)
                               Text(midi.sources.isEmpty ? "No input endpoint detected" : midi.sources.joined(separator: " · ")).font(.caption)
@@ -4234,7 +4351,7 @@ workflows:
                           HStack(alignment: .center) {
                               VStack(alignment: .leading, spacing: 1) {
                                   Text("PianoMentor").font(compact ? .headline : .title2.bold())
-                                  Text(midi.instrumentNames.isEmpty ? "No MIDI device" : midi.instrumentNames.map { displayInstrument($0) }.joined(separator: " · "))
+                                  Text(midi.instruments.isEmpty ? "No MIDI device" : midi.instruments.map { displayInstrument($0) }.joined(separator: " · "))
                                       .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                               }
                               Spacer()
@@ -4298,16 +4415,33 @@ workflows:
               private var aliases: [String: String] {
                   (try? JSONDecoder().decode([String: String].self, from: Data(instrumentAliases.utf8))) ?? [:]
               }
-              private func displayInstrument(_ reported: String) -> String {
-                  if let alias = aliases[reported], !alias.isEmpty { return alias + " (" + reported + ")" }
-                  return reported
+              private func instrumentAlias(_ connection: MIDIManager.ConnectedInstrument) -> String {
+                  if let alias = aliases[connection.id] { return alias }
+                  // Respect old aliases only when the old label is unambiguous.
+                  if midi.instruments.filter({ $0.reportedName == connection.reportedName }).count == 1 {
+                      return aliases[connection.reportedName] ?? ""
+                  }
+                  return ""
               }
-              private func aliasBinding(_ reported: String) -> Binding<String> {
-                  Binding(get: { aliases[reported] ?? "" }, set: { value in
+              private func displayInstrument(_ connection: MIDIManager.ConnectedInstrument) -> String {
+                  let alias = instrumentAlias(connection).trimmingCharacters(in: .whitespacesAndNewlines)
+                  return alias.isEmpty ? connection.reportedName : alias
+              }
+              private func displayEndpoint(_ endpoint: MIDIEndpointRef, fallback: String) -> String {
+                  guard let key = midi.instrumentKeys[endpoint],
+                        let connection = midi.instruments.first(where: { $0.id == key }) else { return fallback }
+                  let model = displayInstrument(connection)
+                  return model == fallback || model.localizedCaseInsensitiveContains(fallback) ? model : model + " · " + fallback
+              }
+              private func aliasBinding(_ connection: MIDIManager.ConnectedInstrument) -> Binding<String> {
+                  Binding(get: { instrumentAlias(connection) }, set: { value in
                       var names = aliases
                       let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                      if trimmed.isEmpty { names.removeValue(forKey: reported) }
-                      else { names[reported] = trimmed }
+                      if midi.instruments.filter({ $0.reportedName == connection.reportedName }).count == 1 {
+                          names.removeValue(forKey: connection.reportedName)
+                      }
+                      if trimmed.isEmpty { names.removeValue(forKey: connection.id) }
+                      else { names[connection.id] = value }
                       if let data = try? JSONEncoder().encode(names), let json = String(data: data, encoding: .utf8) { instrumentAliases = json }
                   })
               }
@@ -4377,15 +4511,24 @@ workflows:
                               if midi.sources.isEmpty && midi.destinations.isEmpty {
                                   Label("No MIDI device detected", systemImage: "cable.connector")
                               } else {
-                                  ForEach(Array(midi.instrumentNames.enumerated()), id: \.offset) { _, name in
-                                      Label(displayInstrument(name), systemImage: "pianokeys")
+                                  ForEach(midi.instruments) { connection in
+                                      VStack(alignment: .leading, spacing: 4) {
+                                          Label(displayInstrument(connection), systemImage: "pianokeys")
+                                          if MIDIInstrumentIdentity.isGeneric(connection.reportedName) {
+                                              TextField("Instrument model (e.g. Yamaha PSS-A50)", text: aliasBinding(connection))
+                                                  .font(.subheadline)
+                                                  .accessibilityLabel("Instrument model for " + connection.reportedName)
+                                              Text("USB reports " + connection.reportedName + " without a specific model. Name it once here.")
+                                                  .font(.caption).foregroundStyle(.secondary)
+                                          }
+                                      }
                                   }
                               }
                               if !midi.destinationIDs.isEmpty {
                                   Picker("MIDI output", selection: Binding(get: { midi.selectedDestination }, set: { midi.selectDestination($0) })) {
                                       Text("Automatic").tag(Optional<MIDIEndpointRef>.none)
                                       ForEach(Array(midi.destinationIDs.enumerated()), id: \.element) { index, endpoint in
-                                          Text(index < midi.destinations.count ? midi.destinations[index] : "MIDI device").tag(Optional(endpoint))
+                                          Text(displayEndpoint(endpoint, fallback: index < midi.destinations.count ? midi.destinations[index] : "MIDI device")).tag(Optional(endpoint))
                                       }
                                   }.disabled(midi.isPlaying)
                                   Picker("Output profile", selection: Binding(get: { midi.mechanicalChannelMode }, set: { midi.selectAcousticProfile($0) })) {
@@ -4394,6 +4537,18 @@ workflows:
                                   }.disabled(midi.isPlaying)
                                   Text("Standard preserves original channels and timing. For a Disklavier or other mechanical piano, select Acoustic. This choice is remembered per output.")
                                       .font(.caption).foregroundStyle(.secondary)
+                                  if !midi.mechanicalChannelMode {
+                                      Picker("Playback voice", selection: Binding(get: { midi.digitalVoiceMode }, set: { midi.selectDigitalVoiceMode($0) })) {
+                                          ForEach(DigitalPianoVoice.Mode.allCases, id: \.self) { mode in
+                                              Text(mode.title).tag(mode)
+                                          }
+                                      }.disabled(midi.isGuiding || midi.isRecordingInput)
+                                      if midi.digitalVoiceMode == .followKeyboard {
+                                          Text(midi.followedVoiceLabel).font(.caption).foregroundStyle(.secondary)
+                                          Text("Select a voice on the connected keyboard after connecting, with Program Change enabled. The same sound is used on every melodic MIDI channel.")
+                                              .font(.caption).foregroundStyle(.secondary)
+                                      }
+                                  }
                               }
                               Button { showingBluetoothMIDI = true } label: { Label("Connect Bluetooth MIDI", systemImage: "wave.3.right") }
                                   .disabled(midi.isPlaying)
@@ -4408,13 +4563,13 @@ workflows:
                           }
                           Section {
                               DisclosureGroup(isExpanded: $advancedMIDISettings) {
-                                  if !midi.instrumentNames.isEmpty {
-                                      DisclosureGroup("Name an older instrument") {
-                                          ForEach(midi.instrumentNames, id: \.self) { name in
-                                              Text(name).font(.caption).foregroundStyle(.secondary)
-                                              TextField("Optional instrument name", text: aliasBinding(name))
+                                  if !midi.instruments.isEmpty {
+                                      DisclosureGroup("Name your instrument") {
+                                          ForEach(midi.instruments) { connection in
+                                              Text(connection.reportedName).font(.caption).foregroundStyle(.secondary)
+                                              TextField("Optional instrument name", text: aliasBinding(connection))
                                           }
-                                          Text("A DIN MIDI adapter may identify only the adapter. Use a label for your instrument; it is remembered for that reported connection name.").font(.caption).foregroundStyle(.secondary)
+                                          Text("Names are saved for the individual MIDI connection reported by iPadOS, not for the manufacturer.").font(.caption).foregroundStyle(.secondary)
                                       }
                                   }
                               Toggle("Legacy MIDI packet transport (diagnostic)", isOn: Binding(get: { midi.mechanicalLegacyPackets }, set: { midi.stopPlayback(); midi.mechanicalLegacyPackets = $0 }))
@@ -4423,7 +4578,7 @@ workflows:
                                   Picker("MIDI input", selection: Binding(get: { midi.selectedSource }, set: { midi.selectSource($0) })) {
                                       Text("All connected sources").tag(Optional<MIDIEndpointRef>.none)
                                       ForEach(Array(midi.sourceIDs.enumerated()), id: \.element) { index, endpoint in
-                                          Text(index < midi.sources.count ? midi.sources[index] : "MIDI source").tag(Optional(endpoint))
+                                          Text(displayEndpoint(endpoint, fallback: index < midi.sources.count ? midi.sources[index] : "MIDI source")).tag(Optional(endpoint))
                                       }
                                   }.disabled(midi.isRecordingInput)
                                   if midi.sourceIDs.isEmpty { Text("No MIDI input detected").font(.caption) }
@@ -4435,7 +4590,7 @@ workflows:
                                   Picker("MIDI output", selection: Binding(get: { midi.selectedDestination }, set: { midi.selectDestination($0) })) {
                                       Text("Automatic").tag(Optional<MIDIEndpointRef>.none)
                                       ForEach(Array(midi.destinationIDs.enumerated()), id: \.element) { index, endpoint in
-                                          Text(index < midi.destinations.count ? midi.destinations[index] : "MIDI Device").tag(Optional(endpoint))
+                                          Text(displayEndpoint(endpoint, fallback: index < midi.destinations.count ? midi.destinations[index] : "MIDI Device")).tag(Optional(endpoint))
                                       }
                                   }.disabled(midi.isPlaying)
                                   if !midi.outputDiagnostics.isEmpty { Text(midi.outputDiagnostics).font(.caption.monospacedDigit()) }
@@ -5797,6 +5952,8 @@ workflows:
           /tmp/pianomentor-enspire-tests
           swiftc Support/LibraryNavigation.swift Support/LibraryNavigationTests.swift -o /tmp/pianomentor-library-tests
           /tmp/pianomentor-library-tests
+          swiftc Support/DigitalPianoVoice.swift Support/MIDIInstrumentIdentity.swift Support/DigitalPianoVoiceTests.swift -o /tmp/pianomentor-digital-voice-tests
+          /tmp/pianomentor-digital-voice-tests
           swiftc Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/PlannerTests.swift -o /tmp/pianomentor-regression
           /tmp/pianomentor-regression "PianoMentor/Bach - Prelude in C BWV 846.mid"
           # Original synthetic files: exercise the exact production reader, not a parallel parser.
