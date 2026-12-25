@@ -24,7 +24,7 @@ workflows:
         script: |
           set -e
           mkdir -p PianoMentor
-          cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/RecordingEditorView.swift PianoMentor/
+          cp Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/RecordingEditorView.swift Support/LibraryNavigation.swift PianoMentor/
           cp Support/ENSPIRECatalog.swift Support/ENSPIRELibraryView.swift Support/ENSPIREPlayerView.swift Support/QuickTourView.swift PianoMentor/
           python3 - <<'PY'
           import plistlib
@@ -838,7 +838,10 @@ workflows:
                       if let last = self.lastNote, !self.activeNotes.contains(last) {
                           self.lastNote = self.activeNotes.max()
                       }
-                      if selected && !receivedEvents.isEmpty { self.status = "MIDI input · \(self.activeNotes.count) held" }
+                      if selected && !receivedEvents.isEmpty {
+                          let message = "MIDI input · \(self.activeNotes.count) held"
+                          if self.status != message { self.status = message }
+                      }
                       // Keep the latest raw packet visible but avoid expensive endpoint-name
                       // queries during every playback feedback callback.
                       if receivedAt - self.inputLastPublish >= 0.25 {
@@ -1280,8 +1283,9 @@ workflows:
               }
               func previewScoreSeek(_ beat: Double) {
                   playbackChangeMessage = nil
-                  guard let index = scoreBeats.indices.min(by: { abs(scoreBeats[$0] - beat) < abs(scoreBeats[$1] - beat) }) else { return }
+                  guard let index = LibraryNavigation.nearestIndex(beats: scoreBeats, to: beat) else { return }
                   resumeHeldNotes = false
+                  guard selectedSeekBeat != scoreBeats[index] || scorePosition != index - 1 || scorePlayheadBeat != scoreBeats[index] else { return }
                   selectedSeekBeat = scoreBeats[index]
                   scorePlayheadBeat = scoreBeats[index]
                   scorePosition = index - 1
@@ -1596,7 +1600,7 @@ workflows:
                       lastProgressPublish = now
                       DispatchQueue.main.asyncAfter(deadline: .now() + displayDelay) { [weak self] in
                           guard let self, generation == self.playbackGeneration else { return }
-                          self.scorePlayheadBeat = beat
+                          if self.scorePlayheadBeat != beat { self.scorePlayheadBeat = beat }
                       }
                   }
                   func waitForGroup(_ index: Int, remaining: Double) {
@@ -1657,7 +1661,7 @@ workflows:
                               let pedal = pedalValues.values.contains { $0 >= 64 }
                               DispatchQueue.main.asyncAfter(deadline: .now() + displayDelay) { [weak self] in
                                   guard let self, generation == self.playbackGeneration else { return }
-                                  self.pedalDown = pedal
+                                  if self.pedalDown != pedal { self.pedalDown = pedal }
                               }
                               if local { self.sampler.sendController(64, withValue: velocity, onChannel: channel) }
                               else { self.send(status: statusByte, note: 64, velocity: velocity, to: dest) }
@@ -1698,9 +1702,9 @@ workflows:
                       let finished = i == timeline.count
                       DispatchQueue.main.asyncAfter(deadline: .now() + displayDelay) { [weak self] in
                           guard let self, generation == self.playbackGeneration else { return }
-                          self.playbackNotes = visualNotes
-                          self.lastPlaybackNotes = visualNotes
-                          self.scorePosition = visualCursor
+                          if self.playbackNotes != visualNotes { self.playbackNotes = visualNotes }
+                          if self.lastPlaybackNotes != visualNotes { self.lastPlaybackNotes = visualNotes }
+                          if self.scorePosition != visualCursor { self.scorePosition = visualCursor }
                           if finished {
                               if self.songLoopEnabled, let loop {
                                   // Allow the selected range's trailing rest and safely release before restarting.
@@ -2785,6 +2789,13 @@ workflows:
               }
               @State private var importingMIDI = false
               @State private var importedSongs: [URL] = []
+              @State private var musicSongs: [URL] = []
+              @State private var recordings: [URL] = []
+              @State private var libraryDisplayNames: [URL: String] = [:]
+              @State private var filteredSongs: [URL] = []
+              @State private var playbackQueue: [URL] = []
+              @State private var pendingLibrarySong: URL?
+              @State private var pendingLibraryQueue: [URL] = []
               @AppStorage("preferOriginalSustainFilter") private var pedalFilter = "preferred"
               private struct CheckedPiece: Sendable {
                   let fingerprint: String
@@ -2807,7 +2818,9 @@ workflows:
                   })
                   if qualityScanBusy && inputs == pendingQualityInputs { return }
                   let missing = inputs.filter { musicQuality[$0.key]?.fingerprint != $0.value }
-                  musicQuality = musicQuality.filter { inputs[$0.key] == $0.value.fingerprint }
+                  let retained = musicQuality.filter { inputs[$0.key] == $0.value.fingerprint }
+                  if retained.count != musicQuality.count { musicQuality = retained }
+                  if missing.isEmpty && !qualityScanBusy { return }
                   let scan = UUID()
                   qualityScanID = scan
                   pendingQualityInputs = inputs
@@ -2829,6 +2842,7 @@ workflows:
                       guard qualityScanID == scan else { return }
                       musicQuality.merge(results, uniquingKeysWith: { _, new in new })
                       qualityScanBusy = false
+                      if showLibraryBrowser { refreshFilteredSongs() }
                   }
               }
               private func qualityLabel(_ song: URL) -> String {
@@ -2861,11 +2875,31 @@ workflows:
                   for song in bundled + imported { unique[song.lastPathComponent] = song }
                   // Retain legacy recording paths and playlist identities, but keep
                   // them out of the regular browse view. New named recordings reside in My Recordings.
-                  let regular = unique.values.filter { !RecordingStore().isSavedRecording($0) }
-                  importedSongs = (regular + RecordingStore().savedRecordings()).sorted {
+                  let store = RecordingStore()
+                  let regular = unique.values.filter { !store.isSavedRecording($0) }.sorted {
                       $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
                   }
+                  let saved = store.savedRecordings().sorted {
+                      store.title(for: $0).localizedStandardCompare(store.title(for: $1)) == .orderedAscending
+                  }
+                  if musicSongs != regular { musicSongs = regular }
+                  if recordings != saved { recordings = saved }
+                  let all = (regular + saved).sorted {
+                      $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+                  }
+                  if importedSongs != all { importedSongs = all }
+                  var names: [URL: String] = [:]
+                  for song in regular {
+                      if let track = classicalTrack(song) { names[song] = track.composer + " · " + track.title }
+                      else { names[song] = song.deletingPathExtension().lastPathComponent }
+                  }
+                  for song in saved { names[song] = store.title(for: song) }
+                  if libraryDisplayNames != names { libraryDisplayNames = names }
+                  let available = Set(all)
+                  let retained = playbackQueue.filter { available.contains($0) }
+                  if retained != playbackQueue { playbackQueue = retained }
                   refreshQuality()
+                  if showLibraryBrowser { refreshFilteredSongs() }
                   // Seed only existing personal imports once, never auto-fill the test catalogue.
                   if !repertoireInitialized {
                       saveRepertoire(Array(musicSongs.filter { classicalTrack($0) == nil }.prefix(5)).map(\.lastPathComponent))
@@ -2957,6 +2991,7 @@ workflows:
                   return Self.classicalCatalogue[song.lastPathComponent]
               }
               private func displaySongName(_ song: URL) -> String {
+                  if let name = libraryDisplayNames[song] { return name }
                   if let track = classicalTrack(song) { return track.composer + " · " + track.title }
                   if RecordingStore().isSavedRecording(song) { return RecordingStore().title(for: song) }
                   return song.deletingPathExtension().lastPathComponent
@@ -2975,12 +3010,6 @@ workflows:
               @State private var confirmRecordingDelete = false
               @State private var recordingManagerError = ""
               private func editableRecording(_ url: URL) -> Bool { RecordingStore().isSavedRecording(url) }
-              private var musicSongs: [URL] { importedSongs.filter { !editableRecording($0) } }
-              private var recordings: [URL] {
-                  importedSongs.filter { editableRecording($0) }.sorted { a, b in
-                      displaySongName(a).localizedStandardCompare(displaySongName(b)) == .orderedAscending
-                  }
-              }
               private var recordButtonTitle: String {
                   midi.isRecordingInput ? "Stop recording" : recoverableDraft ? "Resume draft" : "Record"
               }
@@ -3140,6 +3169,9 @@ workflows:
                   }
               }
               private func openLibraryBrowser() {
+                  pendingLibrarySong = nil
+                  pendingLibraryQueue = []
+                  refreshFilteredSongs()
                   showLibraryBrowser = true
               }
               @AppStorage("scoreZoom") private var scoreZoom = 1.0
@@ -3161,9 +3193,10 @@ workflows:
               @State private var advancedLibrarySettings = false
               @State private var advancedMIDISettings = false
               @State private var showingBluetoothMIDI = false
-              private var filteredSongs: [URL] {
+              private func refreshFilteredSongs() {
                   let members = playlists[selectedPlaylist] ?? []
                   let songs = selectedPlaylist.isEmpty ? musicSongs : members.compactMap { name in musicSongs.first { $0.lastPathComponent == name } }
+                  let favorites = favoriteNames
                   let matching = songs.filter { song in
                       let track = classicalTrack(song)
                       let sourceMatches = librarySource == "all" ||
@@ -3171,19 +3204,41 @@ workflows:
                           (librarySource == "imported" && track == nil)
                       let composerMatches = (librarySource != "classical" && librarySource != "ragtime") || composerFilter.isEmpty || track?.composer == composerFilter
                       return sourceMatches && composerMatches &&
-                          (!favoritesOnly || favoriteNames.contains(song.lastPathComponent)) &&
+                          (!favoritesOnly || favorites.contains(song.lastPathComponent)) &&
                           (songSearch.isEmpty || displaySongName(song).localizedCaseInsensitiveContains(songSearch) ||
                            song.lastPathComponent.localizedCaseInsensitiveContains(songSearch)) &&
                           (pedalFilter != "only" || musicQuality[song]?.quality?.preferred == true)
                   }
-                  if pedalFilter != "preferred" { return matching }
-                  return matching.sorted { a, b in
-                      let left = qualityRank(a), right = qualityRank(b)
-                      if left != right { return left < right }
-                      return displaySongName(a).localizedStandardCompare(displaySongName(b)) == .orderedAscending
+                  let ordered: [URL]
+                  if pedalFilter != "preferred" { ordered = matching }
+                  else {
+                      ordered = matching.sorted { a, b in
+                          let left = qualityRank(a), right = qualityRank(b)
+                          if left != right { return left < right }
+                          return displaySongName(a).localizedStandardCompare(displaySongName(b)) == .orderedAscending
+                      }
                   }
+                  if filteredSongs != ordered { filteredSongs = ordered }
               }
-              private func openSong(_ song: URL) {
+              private var nextSong: URL? {
+                  guard let selectedSong else { return nil }
+                  let queue = playbackQueue.isEmpty ? musicSongs : playbackQueue
+                  return LibraryNavigation.next(in: queue, after: selectedSong)
+              }
+              private func advanceSong() {
+                  guard nativeSelection == nil, !midi.isGuiding, !midi.isRecordingInput, let next = nextSong else { return }
+                  let continuePlaying = midi.isPlaying || midi.songAtEnd
+                  selectedSong = next
+                  // playSong performs the same generation cancellation, note-off and
+                  // pedal release used by ordinary track changes.
+                  if continuePlaying { midi.playSong(next) }
+                  else { midi.prepareSong(next) }
+              }
+              private func openSong(_ song: URL, queue: [URL]? = nil) {
+                  if let queue, queue.contains(song) { playbackQueue = queue }
+                  else if selectedSong != song || !playbackQueue.contains(song) {
+                      playbackQueue = musicSongs.contains(song) ? musicSongs : [song]
+                  }
                   if selectedSong != song || !midi.hasPreparedSong(song) {
                       selectedSong = song
                       midi.prepareSong(song)
@@ -3193,24 +3248,64 @@ workflows:
                   practiceVisible = false
                   sidebarVisible = false
               }
+              private struct LibraryChoice: Identifiable {
+                  let id: String
+                  let title: String
+              }
+              private struct LibraryChoiceList: View {
+                  @Environment(\.dismiss) private var dismiss
+                  let title: String
+                  let choices: [LibraryChoice]
+                  let selection: String
+                  let onSelect: (String) -> Void
+                  var body: some View {
+                      List(choices) { choice in
+                          Button {
+                              onSelect(choice.id)
+                              dismiss()
+                          } label: {
+                              HStack {
+                                  Text(choice.title).foregroundStyle(.primary)
+                                  Spacer()
+                                  if selection == choice.id { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                              }.contentShape(Rectangle())
+                          }.buttonStyle(.plain)
+                          .accessibilityValue(selection == choice.id ? "Selected" : "")
+                      }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                  }
+              }
+              private func libraryChoice(_ title: String, selection: String, choices: [LibraryChoice], onSelect: @escaping (String) -> Void) -> some View {
+                  NavigationLink {
+                      LibraryChoiceList(title: title, choices: choices, selection: selection, onSelect: onSelect)
+                  } label: {
+                      HStack {
+                          Text(title)
+                          Spacer()
+                          Text(choices.first(where: { $0.id == selection })?.title ?? title)
+                              .foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                      }
+                  }
+              }
               @ViewBuilder private var musicSourceControls: some View {
                   if !Self.classicalCatalogue.isEmpty {
-                      Picker("Music source", selection: $librarySource) {
-                          Text("All music").tag("all")
-                          Text("Classical (\(Self.classicalCatalogue.values.filter { $0.libraryGenre == "classical" }.count))").tag("classical")
-                          Text("Jazz & ragtime (\(Self.classicalCatalogue.values.filter { $0.libraryGenre == "ragtime" }.count))").tag("ragtime")
-                          Text("My imported music").tag("imported")
-                      }
-                      .onChange(of: librarySource) { _, _ in
+                      libraryChoice("Music source", selection: librarySource, choices: [
+                          LibraryChoice(id: "all", title: "All music"),
+                          LibraryChoice(id: "classical", title: "Classical (\(Self.classicalCatalogue.values.filter { $0.libraryGenre == "classical" }.count))"),
+                          LibraryChoice(id: "ragtime", title: "Jazz & ragtime (\(Self.classicalCatalogue.values.filter { $0.libraryGenre == "ragtime" }.count))"),
+                          LibraryChoice(id: "imported", title: "My imported music")
+                      ]) { value in
+                          guard value != librarySource else { return }
+                          librarySource = value
                           composerFilter = ""
                           selectedPlaylist = ""
                           favoritesOnly = false
                           songSearch = ""
+                          refreshFilteredSongs()
                       }
                       if librarySource == "classical" || librarySource == "ragtime" {
-                          Picker("Composer", selection: $composerFilter) {
-                              Text("All composers").tag("")
-                              ForEach(classicalComposers, id: \.self) { Text($0).tag($0) }
+                          libraryChoice("Composer", selection: composerFilter, choices: [LibraryChoice(id: "", title: "All composers")] + classicalComposers.map { LibraryChoice(id: $0, title: $0) }) {
+                              composerFilter = $0
+                              refreshFilteredSongs()
                           }
                       }
                   }
@@ -3350,7 +3445,7 @@ workflows:
                       Section("Current repertoire (\(currentRepertoire.count)/5)") {
                           ForEach(currentRepertoire, id: \.self) { song in
                               HStack(spacing: 8) {
-                                  Button { openSong(song) } label: {
+                                  Button { openSong(song, queue: currentRepertoire) } label: {
                                       HStack(spacing: 8) {
                                           Image(systemName: selectedSong == song ? "music.note.list" : "music.note")
                                           Text(displaySongName(song)).multilineTextAlignment(.leading)
@@ -3402,26 +3497,30 @@ workflows:
                   .listStyle(.insetGrouped)
               }
               private var musicLibraryBrowser: some View {
-                  NavigationStack {
+                  let names = Set(repertoireNames)
+                  let favorites = favoriteNames
+                  let collections = playlists
+                  let collectionNames = collections.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                  let repertoireCount = currentRepertoire.count
+                  return NavigationStack {
                       List {
                           Section {
-                              Text("\(currentRepertoire.count) of 5 repertoire slots used. Tap + to add a piece or ✓ to remove it. Tap a title to open it.")
+                              Text("\(repertoireCount) of 5 repertoire slots used. Tap + to add a piece or ✓ to remove it. Tap a title to open it.")
                                   .font(.caption).foregroundStyle(.secondary)
                               musicSourceControls
-                              Picker("Pedal preference", selection: $pedalFilter) {
-                                  Text("Prefer original sustain").tag("preferred")
-                                  Text("Original sustain only").tag("only")
-                                  Text("All pieces").tag("all")
-                              }
+                              libraryChoice("Pedal preference", selection: pedalFilter, choices: [
+                                  LibraryChoice(id: "preferred", title: "Prefer original sustain"),
+                                  LibraryChoice(id: "only", title: "Original sustain only"),
+                                  LibraryChoice(id: "all", title: "All pieces")
+                              ]) { value in pedalFilter = value; refreshFilteredSongs() }
                               if qualityScanBusy { ProgressView("Checking MIDI performances…").font(.caption) }
                           HStack {
                               Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                               TextField("Search songs", text: $songSearch)
                               if !songSearch.isEmpty { Button { songSearch = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless) }
                           }
-                          Picker("Collection", selection: $selectedPlaylist) {
-                              Text("All music").tag("")
-                              ForEach(playlistNames, id: \.self) { Text($0).tag($0) }
+                          libraryChoice("Collection", selection: selectedPlaylist, choices: [LibraryChoice(id: "", title: "All music")] + collectionNames.map { LibraryChoice(id: $0, title: $0) }) {
+                              selectedPlaylist = $0; refreshFilteredSongs()
                           }
                           HStack {
                               Button { beginPlaylist() } label: { Label("New playlist", systemImage: "plus.circle") }
@@ -3433,9 +3532,17 @@ workflows:
                               }
                           }
                           Toggle("Favorites only", isOn: $favoritesOnly)
+                          }
+                          Section {
                           ForEach(filteredSongs, id: \.self) { song in
                               HStack(spacing: 8) {
-                                  Button { openSong(song); showLibraryBrowser = false } label: {
+                                  Button {
+                                      // Capture the exact composer/playlist/search order and defer
+                                      // loading the MIDI file until the browser has dismissed.
+                                      pendingLibrarySong = song
+                                      pendingLibraryQueue = filteredSongs
+                                      showLibraryBrowser = false
+                                  } label: {
                                       HStack(spacing: 8) {
                                           Image(systemName: selectedSong == song ? "music.note.list" : "music.note")
                                           VStack(alignment: .leading, spacing: 3) {
@@ -3448,23 +3555,23 @@ workflows:
                                       }.contentShape(Rectangle())
                                   }.buttonStyle(.borderless)
                                   Button { toggleRepertoire(song) } label: {
-                                      Image(systemName: repertoireNames.contains(song.lastPathComponent) ? "checkmark.circle.fill" : "plus.circle")
+                                      Image(systemName: names.contains(song.lastPathComponent) ? "checkmark.circle.fill" : "plus.circle")
                                   }.buttonStyle(.borderless)
-                                  .disabled(!repertoireNames.contains(song.lastPathComponent) && currentRepertoire.count >= 5)
-                                  .accessibilityLabel(repertoireNames.contains(song.lastPathComponent) ? "Remove from current repertoire" : "Add to current repertoire")
+                                  .disabled(!names.contains(song.lastPathComponent) && repertoireCount >= 5)
+                                  .accessibilityLabel(names.contains(song.lastPathComponent) ? "Remove from current repertoire" : "Add to current repertoire")
                                   Button { toggleFavorite(song) } label: {
-                                      Image(systemName: favoriteNames.contains(song.lastPathComponent) ? "star.fill" : "star")
+                                      Image(systemName: favorites.contains(song.lastPathComponent) ? "star.fill" : "star")
                                   }.buttonStyle(.borderless)
-                                  .accessibilityLabel(favoriteNames.contains(song.lastPathComponent) ? "Remove favorite" : "Add favorite")
+                                  .accessibilityLabel(favorites.contains(song.lastPathComponent) ? "Remove favorite" : "Add favorite")
                                   Menu {
                                       if let track = classicalTrack(song) {
                                           Button { musicCredits = track } label: { Label("Music source and license", systemImage: "info.circle") }
                                       }
                                       ShareLink(item: song) { Label("Share original MIDI", systemImage: "square.and.arrow.up") }
                                       Button { beginPlaylist(for: song) } label: { Label("New playlist", systemImage: "plus") }
-                                      ForEach(playlistNames, id: \.self) { playlist in
+                                      ForEach(collectionNames, id: \.self) { playlist in
                                           Button { toggleSong(song, in: playlist) } label: {
-                                              Label(playlist, systemImage: playlists[playlist]?.contains(song.lastPathComponent) == true ? "checkmark" : "music.note.list")
+                                              Label(playlist, systemImage: collections[playlist]?.contains(song.lastPathComponent) == true ? "checkmark" : "music.note.list")
                                           }
                                       }
                                   } label: { Image(systemName: "ellipsis.circle") }
@@ -3482,6 +3589,11 @@ workflows:
                       .navigationTitle("Music Library")
                       .navigationBarTitleDisplayMode(.inline)
                       .toolbar { Button("Done") { showLibraryBrowser = false } }
+                      .onChange(of: songSearch) { _, _ in refreshFilteredSongs() }
+                      .onChange(of: favoritesOnly) { _, _ in refreshFilteredSongs() }
+                      .onChange(of: favoriteMIDIFiles) { _, _ in refreshFilteredSongs() }
+                      .onChange(of: playlistJSON) { _, _ in refreshFilteredSongs() }
+                      .onChange(of: selectedPlaylist) { _, _ in refreshFilteredSongs() }
                       .sheet(item: $musicCredits) { track in musicCreditsView(track) }
                       .alert("New playlist", isPresented: $creatingPlaylist) {
                           TextField("Playlist name", text: $newPlaylistName)
@@ -3556,6 +3668,14 @@ workflows:
                           Image(systemName: "backward.end.fill")
                       }.accessibilityLabel("Return to beginning")
                           .disabled(selectedSong == nil || midi.scoreGroups.isEmpty)
+                      Button { advanceSong() } label: {
+                          HStack(spacing: 4) {
+                              Image(systemName: "forward.end.fill")
+                              if !compact { Text("Next") }
+                          }
+                      }.accessibilityLabel("Next track")
+                       .accessibilityHint("Next piece in the selected composer or collection")
+                       .disabled(nextSong == nil || midi.isGuiding || midi.isRecordingInput)
                       if midi.songAtEnd { Text("End").font(.caption).foregroundStyle(.secondary) }
                       tempoResetButton
                       Slider(value: $midi.songTempo, in: 0.25...2, step: 0.05)
@@ -4467,6 +4587,9 @@ workflows:
               }
               var body: some View {
                   GeometryReader { geo in
+                      if showLibraryBrowser {
+                          Color(uiColor: .systemBackground)
+                      } else {
                       let wide = geo.size.width >= 700
                       let panelWidth = min(390, max(260, geo.size.width * 0.34))
                       ZStack(alignment: .leading) {
@@ -4515,6 +4638,7 @@ workflows:
                               workspaceSidebar.frame(width: min(390, geo.size.width * 0.88))
                                   .shadow(radius: 8)
                           }
+                      }
                       }
                   }
                   .onChange(of: quality) { _, _ in inversion = 0 }
@@ -4614,8 +4738,15 @@ workflows:
                           importError = error.localizedDescription
                       }
                   }
-                  .sheet(isPresented: $showLibraryBrowser) {
-                      musicLibraryBrowser.presentationDetents([.large])
+                  .fullScreenCover(isPresented: $showLibraryBrowser, onDismiss: {
+                      if let song = pendingLibrarySong {
+                          let queue = pendingLibraryQueue
+                          pendingLibrarySong = nil
+                          pendingLibraryQueue = []
+                          openSong(song, queue: queue)
+                      }
+                  }) {
+                      musicLibraryBrowser
                   }
                   .sheet(isPresented: $showRecordings, onDismiss: {
                       if let url = pendingRecordingEdit {
@@ -4641,7 +4772,7 @@ workflows:
                   }
                   .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
                   .tint([Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))])
-                  .onDisappear { midi.stopPlayback() }
+                  .onDisappear { if !showLibraryBrowser { midi.stopPlayback() } }
                   .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in midi.stopPlayback() }
                   .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
                       guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -4885,7 +5016,7 @@ workflows:
                       func x(_ beat: Double) -> CGFloat { margin + firstNoteInset + CGFloat(beat) * beatWidth - scroll }
                       let leftBeat = max(0, Double((scroll-30) / beatWidth))
                       let rightBeat = Double((scroll + available + 30) / beatWidth)
-                      let visible = beats.indices.filter { beats[$0] >= leftBeat - 1 && beats[$0] <= rightBeat + 1 && groups.indices.contains($0) }
+                      let visible = LibraryNavigation.visibleIndices(beats: beats, groupCount: groups.count, from: leftBeat - 1, through: rightBeat + 1)
                       let pitches = visible.flatMap { groups[$0] }.filter { (21...108).contains($0) }
                       let low = min(18, pitches.map { degree($0) }.min() ?? 18)
                       let high = max(38, pitches.map { degree($0) }.max() ?? 38)
@@ -4909,7 +5040,9 @@ workflows:
                       sheet.fill(Path(CGRect(x: barX - max(4, beatWidth*0.085), y: 0, width: max(8, beatWidth*0.17), height: size.height)), with: .color(.blue.opacity(0.20)))
                       var cursorLine = Path(); cursorLine.move(to: CGPoint(x: barX, y: 0)); cursorLine.addLine(to: CGPoint(x: barX, y: size.height))
                       sheet.stroke(cursorLine, with: .color(.blue.opacity(0.8)), lineWidth: 2)
-                      for (index, beat) in measures.enumerated() {
+                      let visibleMeasures = LibraryNavigation.visibleIndices(beats: measures, groupCount: measures.count, from: leftBeat - 2, through: rightBeat + 2)
+                      for index in visibleMeasures {
+                          let beat = measures[index]
                           let bx = x(beat)-spacing*1.4
                           guard bx >= margin-2 && bx <= size.width+2 else { continue }
                           var line = Path(); line.move(to: CGPoint(x: bx, y: y(38))); line.addLine(to: CGPoint(x: bx, y: y(18)))
@@ -4918,7 +5051,9 @@ workflows:
                       }
                       // Restore the visual division between the two half-bar patterns.
                       // In 4/4 this is beat 3; it is a reading guide, not another numbered measure.
-                      for beat in guides {
+                      let visibleGuides = LibraryNavigation.visibleIndices(beats: guides, groupCount: guides.count, from: leftBeat - 2, through: rightBeat + 2)
+                      for index in visibleGuides {
+                          let beat = guides[index]
                           let bx = x(beat)-spacing*1.4
                           guard bx >= margin-2 && bx <= size.width+2 else { continue }
                           var line = Path(); line.move(to: CGPoint(x: bx, y: y(38))); line.addLine(to: CGPoint(x: bx, y: y(18)))
@@ -5660,6 +5795,8 @@ workflows:
           /tmp/pianomentor-scale-tests
           swiftc Support/ENSPIRECatalog.swift Support/ENSPIRECatalogTests.swift -o /tmp/pianomentor-enspire-tests
           /tmp/pianomentor-enspire-tests
+          swiftc Support/LibraryNavigation.swift Support/LibraryNavigationTests.swift -o /tmp/pianomentor-library-tests
+          /tmp/pianomentor-library-tests
           swiftc Support/MechanicalPlanner.swift Support/MIDIRecording.swift Support/ScoreTiming.swift Support/PlannerTests.swift -o /tmp/pianomentor-regression
           /tmp/pianomentor-regression "PianoMentor/Bach - Prelude in C BWV 846.mid"
           # Original synthetic files: exercise the exact production reader, not a parallel parser.
