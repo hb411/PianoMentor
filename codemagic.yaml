@@ -2939,6 +2939,8 @@ workflows:
                   let credit: String
                   let licenseURL: String
                   let sha256: String
+                  let genre: String?
+                  var libraryGenre: String { genre ?? (composer == "Joplin" ? "ragtime" : "classical") }
                   var id: String { filename }
               }
               private static let classicalCatalogue: [String: ClassicalTrack] = {
@@ -2948,7 +2950,7 @@ workflows:
                   return Dictionary(tracks.map { ($0.filename, $0) }, uniquingKeysWith: { first, _ in first })
               }()
               private var classicalComposers: [String] {
-                  Set(Self.classicalCatalogue.values.map(\.composer)).sorted()
+                  Set(Self.classicalCatalogue.values.filter { $0.libraryGenre == librarySource }.map(\.composer)).sorted()
               }
               private func classicalTrack(_ song: URL) -> ClassicalTrack? {
                   guard song.deletingLastPathComponent().standardizedFileURL.path == Bundle.main.bundleURL.standardizedFileURL.path else { return nil }
@@ -3165,9 +3167,9 @@ workflows:
                   let matching = songs.filter { song in
                       let track = classicalTrack(song)
                       let sourceMatches = librarySource == "all" ||
-                          (librarySource == "classical" && track != nil) ||
+                          ((librarySource == "classical" || librarySource == "ragtime") && track?.libraryGenre == librarySource) ||
                           (librarySource == "imported" && track == nil)
-                      let composerMatches = librarySource != "classical" || composerFilter.isEmpty || track?.composer == composerFilter
+                      let composerMatches = (librarySource != "classical" && librarySource != "ragtime") || composerFilter.isEmpty || track?.composer == composerFilter
                       return sourceMatches && composerMatches &&
                           (!favoritesOnly || favoriteNames.contains(song.lastPathComponent)) &&
                           (songSearch.isEmpty || displaySongName(song).localizedCaseInsensitiveContains(songSearch) ||
@@ -3195,7 +3197,8 @@ workflows:
                   if !Self.classicalCatalogue.isEmpty {
                       Picker("Music source", selection: $librarySource) {
                           Text("All music").tag("all")
-                          Text("Classical collection (\(Self.classicalCatalogue.count))").tag("classical")
+                          Text("Classical (\(Self.classicalCatalogue.values.filter { $0.libraryGenre == "classical" }.count))").tag("classical")
+                          Text("Jazz & ragtime (\(Self.classicalCatalogue.values.filter { $0.libraryGenre == "ragtime" }.count))").tag("ragtime")
                           Text("My imported music").tag("imported")
                       }
                       .onChange(of: librarySource) { _, _ in
@@ -3204,7 +3207,7 @@ workflows:
                           favoritesOnly = false
                           songSearch = ""
                       }
-                      if librarySource == "classical" {
+                      if librarySource == "classical" || librarySource == "ragtime" {
                           Picker("Composer", selection: $composerFilter) {
                               Text("All composers").tag("")
                               ForEach(classicalComposers, id: \.self) { Text($0).tag($0) }
@@ -5438,35 +5441,49 @@ workflows:
           assert bach.stat().st_size == 4676
           import json, hashlib, io, zipfile, unicodedata
           library = Path("PianoMentor")
-          archive_bytes = base64.b64decode(Path("Support/ClassicalLibrary.b64").read_text().strip(), validate=True)
-          with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
-              assert archive.testzip() is None
-              catalogue = json.loads(archive.read("ClassicalCatalogue.json"))
-              assert len(catalogue) == 101 and len({entry["filename"] for entry in catalogue}) == 101
-              # macOS archive tools may decompose accented Unicode filenames.
-              # Keep all display titles and MIDI bytes intact; use stable ASCII
-              # bundle names and update the generated catalogue to match.
-              used = set()
-              for entry in catalogue:
-                  original = entry["filename"]
-                  assert Path(original).name == original and Path(original).suffix.lower() in (".mid", ".midi")
-                  name = unicodedata.normalize("NFKD", original).encode("ascii", "ignore").decode("ascii")
-                  assert name and name.isascii() and Path(name).name == name, original
-                  assert Path(name).suffix.lower() in (".mid", ".midi"), original
-                  assert name.casefold() not in used, f"Bundle filename collision: {original} -> {name}"
-                  used.add(name.casefold())
-                  target = library / name
-                  if original != bach.name:
-                      target.write_bytes(archive.read(original))
-                  else:
-                      assert name == bach.name
-                  assert hashlib.sha256(target.read_bytes()).hexdigest() == entry["sha256"], original
-                  entry["originalFilename"] = original
-                  entry["filename"] = name
-              (library / "ClassicalCatalogue.json").write_text(json.dumps(catalogue, ensure_ascii=False, indent=2), encoding="utf-8")
-              (library / "ClassicalMusic-Credits.txt").write_bytes(archive.read("ClassicalMusic-Credits.txt"))
-          assert len(used) == 101
-          print("Verified 101 classical MIDI resources, ASCII bundle names, original titles and source metadata")
+          # Preserve the original 101 files byte for byte and append a separate
+          # verified historical repertoire pack. All resources are offline.
+          used = set()
+          catalogue = []
+          credits = []
+          hashes = set()
+          for archive_path, expected_count in (
+              ("Support/ClassicalLibrary.b64", 101),
+              ("Support/AdditionalLibrary.b64", 28),
+          ):
+              archive_bytes = base64.b64decode(Path(archive_path).read_text().strip(), validate=True)
+              with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+                  assert archive.testzip() is None
+                  entries = json.loads(archive.read("ClassicalCatalogue.json"))
+                  assert len(entries) == expected_count and len({entry["filename"] for entry in entries}) == expected_count
+                  for entry in entries:
+                      original = entry["filename"]
+                      assert Path(original).name == original and Path(original).suffix.lower() in (".mid", ".midi")
+                      name = unicodedata.normalize("NFKD", original).encode("ascii", "ignore").decode("ascii")
+                      assert name and name.isascii() and Path(name).name == name, original
+                      assert Path(name).suffix.lower() in (".mid", ".midi"), original
+                      assert name.casefold() not in used, f"Bundle filename collision: {original} -> {name}"
+                      used.add(name.casefold())
+                      target = library / name
+                      if original != bach.name:
+                          target.write_bytes(archive.read(original))
+                      else:
+                          assert name == bach.name
+                      digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                      assert digest == entry["sha256"], original
+                      if archive_path.endswith("AdditionalLibrary.b64"):
+                          assert digest not in hashes and entry["genre"] in ("classical", "ragtime")
+                          assert entry["license"] == "Public Domain" and entry["source"] and entry["credit"]
+                      hashes.add(digest)
+                      entry["originalFilename"] = original
+                      entry["filename"] = name
+                      catalogue.append(entry)
+                  credits.append(archive.read("ClassicalMusic-Credits.txt"))
+          (library / "ClassicalCatalogue.json").write_text(json.dumps(catalogue, ensure_ascii=False, indent=2), encoding="utf-8")
+          (library / "ClassicalMusic-Credits.txt").write_bytes(b"\n\n".join(credits))
+          assert len(used) == len(catalogue) == 129
+          assert sum(entry.get("genre", "ragtime" if entry["composer"] == "Joplin" else "classical") == "ragtime" for entry in catalogue) == 16
+          print("Verified 129 offline MIDI resources, ASCII bundle names, original titles and source metadata")
           for p in Path("PianoMentor").rglob("*"):
               if p.suffix.lower() not in (".mid", ".midi"):
                   continue
@@ -5729,7 +5746,7 @@ workflows:
                   let bundled = try FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: "PianoMentor", isDirectory: true), includingPropertiesForKeys: nil).filter {
                       ["mid", "midi"].contains($0.pathExtension.lowercased())
                   }
-                  precondition(bundled.count == 101)
+                  precondition(bundled.count == 129)
                   for file in bundled {
                       let item = try ImportedMIDI.read(file)
                       precondition(!item.notes.isEmpty, "No playable notes: " + file.lastPathComponent)
@@ -5905,19 +5922,19 @@ workflows:
               for asset in ('ClassicalCatalogue.json', 'ClassicalMusic-Credits.txt'):
                   assert z.read(app_root + '/' + asset) == open('PianoMentor/' + asset, 'rb').read(), f"Packaged metadata differs: {asset}"
               catalogue = json.loads(z.read(app_root + '/ClassicalCatalogue.json'))
-              assert len(catalogue) == 101
+              assert len(catalogue) == 129
               expected_names = {entry['filename'] for entry in catalogue}
-              assert len(expected_names) == 101 and all(name.isascii() for name in expected_names)
+              assert len(expected_names) == 129 and all(name.isascii() for name in expected_names)
               prefix = app_root + '/'
               actual_names = {path[len(prefix):] for path in z.namelist()
                               if path.startswith(prefix) and '/' not in path[len(prefix):]
                               and path.lower().endswith(('.mid', '.midi'))}
               assert actual_names == expected_names, f"Missing MIDI: {sorted(expected_names - actual_names)}; unexpected MIDI: {sorted(actual_names - expected_names)}"
-              assert len([path for path in z.namelist() if path.startswith(prefix) and '/' not in path[len(prefix):] and path.lower().endswith(('.mid', '.midi'))]) == 101, 'Duplicate MIDI resources'
+              assert len([path for path in z.namelist() if path.startswith(prefix) and '/' not in path[len(prefix):] and path.lower().endswith(('.mid', '.midi'))]) == 129, 'Duplicate MIDI resources'
               for entry in catalogue:
                   name = entry['filename']
                   assert hashlib.sha256(z.read(prefix + name)).hexdigest() == entry['sha256'], f"Packaged MIDI differs: {name}"
-              print('All 101 classical files and licenses included in IPA')
+              print('All 129 offline MIDI files and licenses included in IPA')
               bank_path = p.rsplit('/', 1)[0] + '/PianoMentor.sf2'
               assert bank_path in z.namelist(), 'Missing offline instrument bank'
               assert z.read(bank_path) == open('PianoMentor/PianoMentor.sf2', 'rb').read()
