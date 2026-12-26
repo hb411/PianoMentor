@@ -7,6 +7,25 @@ enum LibraryNavigation {
         return queue[index + 1]
     }
 
+    static func previous<Item: Equatable>(in queue: [Item], before current: Item) -> Item? {
+        guard let index = queue.firstIndex(of: current), index > 0 else { return nil }
+        return queue[index - 1]
+    }
+
+    // Snapshot the visible order, deduplicate, shuffle without replacement.
+    // On a shuffled repeat cycle, avoid playing the just-ended song first again.
+    static func collectionOrder<Item: Hashable>(_ items: [Item], shuffle: Bool, avoidingFirst last: Item? = nil) -> [Item] {
+        var seen = Set<Item>()
+        var queue = items.filter { seen.insert($0).inserted }
+        if shuffle {
+            queue.shuffle()
+            if let last, queue.count > 1, queue.first == last {
+                queue.swapAt(0, 1)
+            }
+        }
+        return queue
+    }
+
     // Score beats are monotonic: only inspect the visible window, even for long works.
     private static func bound(_ values: [Double], _ target: Double, upper: Bool = false) -> Int {
         var low = 0, high = values.count
@@ -37,3 +56,4 @@ enum LibraryNavigation {
         return upper
     }
 }
+
