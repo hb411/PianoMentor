@@ -2781,6 +2781,16 @@ workflows:
 
           struct ContentView: View {
               @EnvironmentObject var midi: MIDIManager
+              @Environment(\.scenePhase) private var scenePhase
+              @State private var nativePlaybackActive = false
+
+              // A moving score/keyboard is a visible session even with no touches.
+              // Restore the user's system idle timeout whenever the session is idle.
+              private var keepDisplayAwake: Bool {
+                  scenePhase == .active &&
+                      (midi.isPlaying || midi.isGuiding || midi.isRecordingInput ||
+                       (nativeSelection != nil && nativePlaybackActive))
+              }
               @AppStorage("chordOctave") private var chordOctave = 4
               @AppStorage("appearanceMode") private var appearanceMode = 0
               @AppStorage("keyHighlight") private var keyHighlight = 0
@@ -3256,6 +3266,7 @@ workflows:
               private func openNativeSong(_ client: ENSPIRECatalog, _ song: ENSPIRECatalog.Song) {
                   guard !midi.isPlaying && !midi.isGuiding && !midi.isRecordingInput else { return }
                   collectionPlayback = false
+                  nativePlaybackActive = false
                   nativeSelection = ENSPIRENativeSelection(client: client, song: song)
                   showENSPIREMonitor = false
                   page = .midi
@@ -3264,6 +3275,7 @@ workflows:
                   sidebarVisible = false
               }
               private func closeNativeSong() {
+                  nativePlaybackActive = false
                   nativeSelection = nil
                   settingsVisible = false
                   practiceVisible = false
@@ -4835,7 +4847,11 @@ workflows:
                   case .scales: scalePreview
                   case .midi, .practice:
                       if let nativeSelection {
-                          ENSPIREPlayerView(selection: nativeSelection, onClose: closeNativeSong, onSelectSong: openNativeSong)
+                          ENSPIREPlayerView(selection: nativeSelection, onClose: closeNativeSong, onSelectSong: openNativeSong,
+                              onPlaybackActivity: { active in
+                                  // Ignore disappearance of a replaced native selection.
+                                  if self.nativeSelection?.id == nativeSelection.id { nativePlaybackActive = active }
+                              })
                               .environmentObject(midi).id(nativeSelection.id)
                       } else { songPreview }
                   }
@@ -4901,6 +4917,7 @@ workflows:
                       if page == .midi && !importingMIDI && !showDownloadSources { synchronizeFolder() }
                   }
                   .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                      UIApplication.shared.isIdleTimerDisabled = keepDisplayAwake
                       if page == .midi && !importingMIDI { refreshSongs(); synchronizeFolder() }
                   }
                   .sheet(isPresented: $showQuickTour) {
@@ -5037,8 +5054,20 @@ workflows:
                   .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
                   .tint([Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))])
                   .onReceive(midi.finishedLibrarySong) { song in collectionSongFinished(song) }
-                  .onDisappear { if !showLibraryBrowser { collectionPlayback = false; midi.stopPlayback() } }
-                  .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in midi.stopPlayback() }
+                  .onChange(of: keepDisplayAwake, initial: true) { _, awake in
+                      UIApplication.shared.isIdleTimerDisabled = awake
+                  }
+                  .onDisappear {
+                      if !showLibraryBrowser {
+                          collectionPlayback = false
+                          midi.stopPlayback()
+                          UIApplication.shared.isIdleTimerDisabled = false
+                      }
+                  }
+                  .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                      UIApplication.shared.isIdleTimerDisabled = false
+                      midi.stopPlayback()
+                  }
                   .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
                       guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                             AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
