@@ -15,6 +15,7 @@ struct ENSPIREPlayerView: View {
     let selection: ENSPIRENativeSelection
     let onClose: () -> Void
     let onSelectSong: (ENSPIRECatalog, ENSPIRECatalog.Song) -> Void
+    let onPlaybackActivity: (Bool) -> Void
 
     @State private var status: ENSPIRECatalog.Playback?
     @State private var error = ""
@@ -102,6 +103,11 @@ struct ENSPIREPlayerView: View {
         return min(status.lengthSeconds ?? position, position + advance)
     }
     private var state: String { status?.state ?? "" }
+    // Keep visual monitoring alive while a native performance plays or loads.
+    // The last known playing state also bridges a transient network timeout.
+    private var nativeNeedsDisplay: Bool {
+        busy || reconnecting || ["play", "load", "radio"].contains(state)
+    }
     private var canTransport: Bool {
         !busy && !reconnecting && !midi.isPlaying && !midi.isGuiding && !midi.isRecordingInput
     }
@@ -244,9 +250,11 @@ struct ENSPIREPlayerView: View {
             resetEvidence()
             await poll()
         }
+        .onChange(of: nativeNeedsDisplay, initial: true) { _, active in onPlaybackActivity(active) }
         .onChange(of: midi.selectedSource) { _, _ in resetEvidence() }
         .onChange(of: midi.sourceIDs) { _, _ in preferDisklavierInput(); resetEvidence() }
         .onDisappear {
+            onPlaybackActivity(false)
             if let automatic = autoSelectedSource, midi.selectedSource == automatic { midi.selectSource(nil) }
         }
         .sheet(isPresented: $showYamahaBrowser, onDismiss: {
