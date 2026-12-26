@@ -421,6 +421,7 @@ workflows:
           SWIFT
           cat > PianoMentor/MIDIManager.swift <<'SWIFT'
           import Foundation
+          import UIKit
           import CoreMIDI
           import Combine
           import AVFoundation
@@ -473,6 +474,61 @@ workflows:
           }
 
           final class MIDIManager: ObservableObject {
+              // The display lease belongs to the audio/MIDI engine, not a SwiftUI
+              // view or window's scene phase. iPad windowing can make a scene
+              // inactive while its performance is still visible and playing.
+              @Published private(set) var keepScreenOnWhileOpen = UserDefaults.standard.bool(forKey: "keepScreenOnWhileOpen")
+              @Published private(set) var screenAwakeRequested = false
+              private var nativePlaybackActive = false
+              private var displayWakeGeneration: UInt64 = 0
+
+              func setKeepScreenOnWhileOpen(_ enabled: Bool) {
+                  guard enabled != keepScreenOnWhileOpen else { return }
+                  keepScreenOnWhileOpen = enabled
+                  UserDefaults.standard.set(enabled, forKey: "keepScreenOnWhileOpen")
+                  refreshDisplayAwake()
+              }
+              func setNativePlaybackActivity(_ active: Bool) {
+                  nativePlaybackActive = active
+                  refreshDisplayAwake()
+              }
+              private var wantsDisplayAwake: Bool {
+                  isPlaying || isGuiding || isRecordingInput || nativePlaybackActive || keepScreenOnWhileOpen
+              }
+              func refreshDisplayAwake() {
+                  // UIKit's idle timer is app-global and must be set on the main queue.
+                  DispatchQueue.main.async { [weak self] in self?.applyDisplayAwake() }
+              }
+              @MainActor private func setDisplayAwake(_ awake: Bool) {
+                  UIApplication.shared.isIdleTimerDisabled = awake
+                  if screenAwakeRequested != awake { screenAwakeRequested = awake }
+              }
+              @MainActor private func applyDisplayAwake() {
+                  displayWakeGeneration &+= 1
+                  let generation = displayWakeGeneration
+                  if UIApplication.shared.applicationState == .background {
+                      setDisplayAwake(false)
+                  } else if wantsDisplayAwake {
+                      setDisplayAwake(true)
+                  } else if UIApplication.shared.isIdleTimerDisabled {
+                      // Bridge stop/start transitions during continuous playback,
+                      // seeking and voice changes without briefly releasing the lease.
+                      DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                          guard let self, self.displayWakeGeneration == generation, !self.wantsDisplayAwake else { return }
+                          self.setDisplayAwake(false)
+                      }
+                  } else if screenAwakeRequested {
+                      screenAwakeRequested = false
+                  }
+              }
+              func releaseDisplayAwakeForBackground() {
+                  DispatchQueue.main.async { [weak self] in
+                      guard let self, UIApplication.shared.applicationState == .background else { return }
+                      self.displayWakeGeneration &+= 1
+                      self.setDisplayAwake(false)
+                  }
+              }
+
               @Published var activeNotes: Set<Int> = []
               private var held: [UInt64: Int] = [:]
               @Published private(set) var inputDiagnostics = "No note messages received"
@@ -519,7 +575,7 @@ workflows:
               private var attacksBySource: [UInt32: Int] = [:]
               private var musicalBytesBySource: [UInt32: Int] = [:]
               private var inputLastPublish = 0.0
-              @Published private(set) var isRecordingInput = false
+              @Published private(set) var isRecordingInput = false { didSet { if oldValue != isRecordingInput { refreshDisplayAwake() } } }
               @Published private(set) var recordingStatus = ""
               @Published private(set) var lastRecordingURL: URL?
               private var recordingOrigin: Double?
@@ -1202,7 +1258,7 @@ workflows:
               @Published private(set) var scoreLastBeat = 0.0
               private var practiceSong: URL?
               private var guidedSession: ScorePractice.Guide?
-              @Published private(set) var isGuiding = false
+              @Published private(set) var isGuiding = false { didSet { if oldValue != isGuiding { refreshDisplayAwake() } } }
               @Published private(set) var guideTarget: Set<Int> = []
               @Published private(set) var guideMatched: Set<Int> = []
               @Published private(set) var guideFeedback = ""
@@ -1890,7 +1946,7 @@ workflows:
               private var playbackDestination: MIDIEndpointRef?
               private var playbackUsesLocal = false
               @Published var visualDelay = 0.35
-              @Published var isPlaying = false
+              @Published var isPlaying = false { didSet { if oldValue != isPlaying { refreshDisplayAwake() } } }
               // Emitted only after actual score playback reaches its natural end.
               // Pause, rewind, manual stop, route loss and practice loops never emit it.
               let finishedLibrarySong = PassthroughSubject<URL, Never>()
@@ -2781,16 +2837,6 @@ workflows:
 
           struct ContentView: View {
               @EnvironmentObject var midi: MIDIManager
-              @Environment(\.scenePhase) private var scenePhase
-              @State private var nativePlaybackActive = false
-
-              // A moving score/keyboard is a visible session even with no touches.
-              // Restore the user's system idle timeout whenever the session is idle.
-              private var keepDisplayAwake: Bool {
-                  scenePhase == .active &&
-                      (midi.isPlaying || midi.isGuiding || midi.isRecordingInput ||
-                       (nativeSelection != nil && nativePlaybackActive))
-              }
               @AppStorage("chordOctave") private var chordOctave = 4
               @AppStorage("appearanceMode") private var appearanceMode = 0
               @AppStorage("keyHighlight") private var keyHighlight = 0
@@ -3266,7 +3312,7 @@ workflows:
               private func openNativeSong(_ client: ENSPIRECatalog, _ song: ENSPIRECatalog.Song) {
                   guard !midi.isPlaying && !midi.isGuiding && !midi.isRecordingInput else { return }
                   collectionPlayback = false
-                  nativePlaybackActive = false
+                  midi.setNativePlaybackActivity(false)
                   nativeSelection = ENSPIRENativeSelection(client: client, song: song)
                   showENSPIREMonitor = false
                   page = .midi
@@ -3275,7 +3321,7 @@ workflows:
                   sidebarVisible = false
               }
               private func closeNativeSong() {
-                  nativePlaybackActive = false
+                  midi.setNativePlaybackActivity(false)
                   nativeSelection = nil
                   settingsVisible = false
                   practiceVisible = false
@@ -4585,6 +4631,10 @@ workflows:
                           }
                           }
                           Section("Display & keyboard") {
+                          Toggle("Keep screen on while app is open", isOn: Binding(
+                              get: { midi.keepScreenOnWhileOpen }, set: { midi.setKeepScreenOnWhileOpen($0) }))
+                          Text(midi.screenAwakeRequested ? "Auto-Lock prevention active" : "Auto-Lock prevention active during playback, guided practice and recording")
+                              .font(.caption).foregroundStyle(.secondary)
                           Picker("Appearance", selection: $appearanceMode) {
                               Text("System").tag(0)
                               Text("Light").tag(1)
@@ -4850,7 +4900,7 @@ workflows:
                           ENSPIREPlayerView(selection: nativeSelection, onClose: closeNativeSong, onSelectSong: openNativeSong,
                               onPlaybackActivity: { active in
                                   // Ignore disappearance of a replaced native selection.
-                                  if self.nativeSelection?.id == nativeSelection.id { nativePlaybackActive = active }
+                                  if self.nativeSelection?.id == nativeSelection.id { midi.setNativePlaybackActivity(active) }
                               })
                               .environmentObject(midi).id(nativeSelection.id)
                       } else { songPreview }
@@ -4914,10 +4964,12 @@ workflows:
                   }
                   .onChange(of: quality) { _, _ in inversion = 0 }
                   .onReceive(Timer.publish(every: 12, on: .main, in: .common).autoconnect()) { _ in
+                      // Reassert the app-global request if iPad windowing changed it.
+                      midi.refreshDisplayAwake()
                       if page == .midi && !importingMIDI && !showDownloadSources { synchronizeFolder() }
                   }
                   .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                      UIApplication.shared.isIdleTimerDisabled = keepDisplayAwake
+                      midi.refreshDisplayAwake()
                       if page == .midi && !importingMIDI { refreshSongs(); synchronizeFolder() }
                   }
                   .sheet(isPresented: $showQuickTour) {
@@ -5054,18 +5106,18 @@ workflows:
                   .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
                   .tint([Color.blue, .green, .orange, .purple, .red, .teal][min(5, max(0, keyHighlight))])
                   .onReceive(midi.finishedLibrarySong) { song in collectionSongFinished(song) }
-                  .onChange(of: keepDisplayAwake, initial: true) { _, awake in
-                      UIApplication.shared.isIdleTimerDisabled = awake
+                  .onAppear { midi.refreshDisplayAwake() }
+                  .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                      midi.releaseDisplayAwakeForBackground()
                   }
                   .onDisappear {
                       if !showLibraryBrowser {
                           collectionPlayback = false
                           midi.stopPlayback()
-                          UIApplication.shared.isIdleTimerDisabled = false
+                          midi.refreshDisplayAwake()
                       }
                   }
                   .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-                      UIApplication.shared.isIdleTimerDisabled = false
                       midi.stopPlayback()
                   }
                   .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
