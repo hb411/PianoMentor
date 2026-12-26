@@ -5003,6 +5003,7 @@ workflows:
                           openSong(song, queue: queue)
                           if autoplay {
                               collectionPlayback = true
+                              midi.stopPlayback()
                               midi.clearLoop()
                               midi.playSong(song)
                               if !midi.isPlaying { collectionPlayback = false }
